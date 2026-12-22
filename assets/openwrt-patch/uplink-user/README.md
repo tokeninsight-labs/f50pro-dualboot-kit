@@ -1,0 +1,132 @@
+# uplink-user — 受限用户的网络开关服务（`f50pro-uplink` + `f50pro-sim`）
+
+给**受限账号**（`user`，无 shell）使用的两个 ubus 服务，配合 `rpcd` ACL 白名单工作。
+管理员侧（LuCI）不受影响，也不需要这些服务。
+
+| 文件 | 落点 | 作用 |
+|---|---|---|
+| `f50pro-uplink.rpcd` | `/usr/libexec/rpcd/f50pro-uplink` | rpcd 插件：`status/enable/disable/reload/diag` |
+| `f50pro-uplink.sh` | `/usr/libexec/f50pro-uplink.sh` | **状态机 + 路由 + kill-switch**（唯一权威） |
+| `f50pro-uplink-connector.sh` | `/usr/libexec/f50pro-uplink-connector.sh` | 隧道连接器（L2TP：xl2tpd + ppp，可选 strongswan） |
+| `f50pro-uplink.init` | `/etc/init.d/f50pro-uplink` | procd supervisor（每 3 s tick） |
+| `f50pro-sim.rpcd` | `/usr/libexec/rpcd/f50pro-sim` | rpcd 插件：`status/set_slot`（保守探测厂商方法） |
+| `f50pro-user.acl.json` | `/usr/share/rpcd/acl.d/f50pro-user.json` | 用户 ACL 组（默认拒绝 + 逐方法白名单） |
+| `install.sh` | — | 幂等安装器（`--dry-run` 可预览） |
+
+## 接口
+
+### `f50pro-uplink`
+
+| 方法 | 入参 | 返回 |
+|---|---|---|
+| `status` | `{}` | `{ok, enabled, state:"down"\|"connecting"\|"up"\|"error", mode, since, iface?, error?}` |
+| `enable` | `{}` | `{ok, accepted:true, enabled:true}` |
+| `disable` | `{}` | `{ok, accepted:true, enabled:false}` |
+| `reload` | `{}` | `{ok, reloaded:true}`（管理面） |
+| `diag` | `{}` | `{ok, ...}`（管理面，不含凭据） |
+
+`error` 取值：`not_configured` / `missing_dependency:xl2tpd|ppp|strongswan` / 空。
+
+### `f50pro-sim`
+
+| 方法 | 入参 | 返回 |
+|---|---|---|
+| `status` | `{}` | `{ok, supported, current_slot, available_slots, online, reason?}` |
+| `set_slot` | `{slot:1\|2}` | `{ok, accepted}` / `{ok:0, error}` |
+
+`supported:false` 表示本机探测不到可用的厂商方法（界面应显示"不支持"并禁用操作）。
+
+### ACL 组（`f50pro-user`）
+
+```json
+{
+  "f50pro-user": {
+    "read":  { "ubus": { "f50pro-repeater": ["status","scan"],
+                         "f50pro-sim": ["status"],
+                         "f50pro-uplink": ["status"] },
+               "uci": ["wireless","network"] },
+    "write": { "ubus": { "f50pro-repeater": ["connect","disconnect"],
+                         "f50pro-sim": ["set_slot"],
+                         "f50pro-uplink": ["enable","disable"] },
+               "uci": ["wireless"] }
+  }
+}
+```
+
+**不授予**：`uci` 写 `network/dhcp/firewall`、任何 `openclash`/`strongswan`/`xl2tpd` 配置、
+`file`、`f50pro-uplink.reload|diag`、修改密码。默认拒绝，新增能力按方法逐个放开。
+
+## 状态机与 kill-switch
+
+```
+未开启          → 恢复 WAN 默认路由（直连）
+已开启 + 隧道up → 默认路由指向 ppp0
+已开启 + 未就绪 → default blackhole（断网，不回落直连）
+已开启 + 无配置 → state=error reason=not_configured（同样断网）
+```
+
+路由快照存 `/tmp/run/f50pro-uplink.wan`（切换前记录 WAN 的 `via`/`dev`），保证能恢复直连。
+**kill-switch 只在这一处实现**，别处不要再改默认路由。
+
+## 配置
+
+`/etc/f50pro/uplink/config.env`（0600，含凭据）：
+
+```sh
+UPLINK_CONNECTOR=l2tp
+UPLINK_TUNNEL_IFACE=ppp0
+UPLINK_PROBE_IP=1.1.1.1
+UPLINK_L2TP_SERVER=
+UPLINK_L2TP_USER=
+UPLINK_L2TP_PASS=
+UPLINK_L2TP_MTU=1400
+UPLINK_IPSEC_ENABLE=0
+UPLINK_IPSEC_PSK=
+# 可选：SIM 方法名覆盖（探测不出时才需要）
+# UPLINK_SIM_OBJ=unisoc-euicc
+# UPLINK_SIM_STATUS_METHOD=...
+# UPLINK_SIM_SET_METHOD=...
+```
+
+用户开关单独存 `/etc/f50pro/uplink/enabled`（`1`/`0`），**不与配置混在一起**，
+避免配置更新覆盖用户选择。
+
+## 安装
+
+```sh
+./install.sh --dry-run                        # 先看要做什么
+./install.sh --user-password '<打印在机身的密码>'   # 装服务 + 建 user 账号
+ubus call f50pro-uplink status                # 自检
+```
+
+安装器：落文件 → 建 `user` 账号（`/bin/false`）→ 写 `/etc/config/rpcd` 登录段
+（`user` → ACL 组 `f50pro-user`）→ reload rpcd → enable 服务。
+
+## 实现说明与现状
+
+| 部分 | 状态 |
+|---|---|
+| 状态机 / 路由 / kill-switch / rpcd 协议 / ACL | ✅ 已实现，离线桩测通过 |
+| L2TP 连接器（xl2tpd + ppp + 可选 strongswan） | ⚠️ 代码完成但**未实测**（缺真实服务端参数）；缺依赖返回 `missing_dependency:*` |
+| SIM 槽位 | ⚠️ **保守探测**：厂商方法名未知时返回 `supported:false`，候选有歧义时拒绝调用写接口 |
+
+### 为什么用 POSIX sh 而不是 ucode
+
+本仓库的 `f50pro-repeater.rpcd` 用 ucode（大量文本解析）。这里改用 sh 的原因：
+sh 可以用 `sh -n` 与桩程序在无设备的开发机上跑通状态机分支；解析负担不大的场景优先可验证性。
+
+### MSS / MTU
+
+不在脚本里手工 clamp：OpenWrt firewall 的 `mtu_fix`（默认开）会做 TCP MSS clamping。
+隧道 MTU 由 `UPLINK_L2TP_MTU`（默认 1400）控制。若出现"能连不能开网页"，先查 `mtu_fix`。
+
+## 测试
+
+```sh
+.venv/bin/python -m pytest tests/test_uplink_user_assets.py -q
+```
+
+覆盖：脚本语法、ACL 形状（不得含 openclash/unisoc/file/通配）、rpcd `list` 协议、
+状态机三条主分支、开关持久化、`status` 不泄露凭据、安装器 dry-run 安全、
+以及全仓库 lint：**禁止 `$var` 紧跟非 ASCII 字符**
+（bash 3.2 / busybox ash 会把中文首字节并入变量名，已在本项目踩过多次）。

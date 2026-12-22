@@ -1,0 +1,21 @@
+{
+	"f50pro-user": {
+		"description": "F50 Pro 使用者：Wi-Fi / 中继 / SIM 槽位 / 海外网络开关",
+		"read": {
+			"ubus": {
+				"f50pro-repeater": ["status", "scan"],
+				"f50pro-sim": ["status"],
+				"f50pro-uplink": ["status"]
+			},
+			"uci": ["wireless", "network"]
+		},
+		"write": {
+			"ubus": {
+				"f50pro-repeater": ["connect", "disconnect"],
+				"f50pro-sim": ["set_slot"],
+				"f50pro-uplink": ["enable", "disable"]
+			},
+			"uci": ["wireless"]
+		}
+	}
+}
