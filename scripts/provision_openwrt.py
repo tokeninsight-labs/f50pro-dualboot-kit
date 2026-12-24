@@ -999,37 +999,40 @@ WIFI_REPEATER_FILES: tuple[tuple[str, str, int], ...] = (
 )
 
 
-USER_PAGE_ROOT = "/www-portal"
-ADMIN_HTTP_PORT = 8088
 USER_PAGE_MARKER = "data-f50pro-user-page"
 USER_PAGE_PLACEHOLDER = """<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>用户页面</title></head>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>User page</title></head>
 <body data-f50pro-user-page="1" style="font-family:system-ui;padding:2rem;line-height:1.6">
-<h1>用户页面尚未安装</h1>
-<p>这台设备的用户页面（Wi-Fi / 中继 / SIM / 网络开关）还没有部署。</p>
-<p>管理入口在 <code>:8088</code>（LuCI）。</p>
+<h1>User page not installed</h1>
+<p>The user-facing page for this device has not been deployed yet.</p>
 </body></html>
 """
 
 
-def _ensure_http_split_ports(ssh, sftp, *, admin_port: int = ADMIN_HTTP_PORT) -> dict[str, Any]:
+def _ensure_http_split_ports(ssh, sftp, *, user_page_root: str, admin_port: int) -> dict[str, Any]:
     """Serve the user page on :80 (root) and LuCI on :{admin_port}, with separate document roots.
+
+    Both the document root and the admin port are supplied by the caller: this module keeps no
+    deployment-specific naming or port numbers.
 
     Why separate roots instead of just dropping `cgi_prefix` from :80: with one shared root the
     LuCI assets (`/luci-static/...`) and its index redirect stay reachable from :80, so the split is
     cosmetic. A dedicated root makes :80 unable to reach any admin file at all.
     """
+    if not user_page_root or not str(user_page_root).startswith("/"):
+        raise ValueError(f"user_page_root must be an absolute path, got {user_page_root!r}")
+    if not (1 <= int(admin_port) <= 65535) or int(admin_port) == 80:
+        raise ValueError(f"admin_port must be 1..65535 and differ from the user page port (80), got {admin_port!r}")
     # 1) user-page root + placeholder (never overwrite a deployed page)
-    ssh_run(ssh, f"mkdir -p {USER_PAGE_ROOT} && chmod 755 {USER_PAGE_ROOT}", timeout=15)
-    _, has_index, _ = ssh_run(ssh, f"[ -f {USER_PAGE_ROOT}/index.html ] && echo HAS_INDEX || echo NO_INDEX", check=False, timeout=15)
+    ssh_run(ssh, f"mkdir -p {user_page_root} && chmod 755 {user_page_root}", timeout=15)
+    _, has_index, _ = ssh_run(ssh, f"[ -f {user_page_root}/index.html ] && echo HAS_INDEX || echo NO_INDEX", check=False, timeout=15)
     placeholder_written = False
     if "HAS_INDEX" not in (has_index or ""):
         sftp_put_bytes(
             sftp,
             USER_PAGE_PLACEHOLDER.encode("utf-8"),
-            f"{USER_PAGE_ROOT}/index.html",
+            f"{user_page_root}/index.html",
             mode=0o644,
         )
         placeholder_written = True
@@ -1042,7 +1045,7 @@ def _ensure_http_split_ports(ssh, sftp, *, admin_port: int = ADMIN_HTTP_PORT) ->
             f"[ -f {backup} ] || cp -p /etc/config/uhttpd {backup}",
             # :80 — user page only, no cgi prefix at all
             "uci set uhttpd.main=uhttpd",
-            f"uci set uhttpd.main.home='{USER_PAGE_ROOT}'",
+            f"uci set uhttpd.main.home='{user_page_root}'",
             "uci set uhttpd.main.listen_http='0.0.0.0:80'",
             "uci -q delete uhttpd.main.listen_https",
             "uci set uhttpd.main.index_page='index.html'",
@@ -1079,8 +1082,8 @@ def _ensure_http_split_ports(ssh, sftp, *, admin_port: int = ADMIN_HTTP_PORT) ->
             key, value = line.split("=", 1)
             kv[key.strip()] = value.strip()
     problems: list[str] = []
-    if kv.get("HOME") != USER_PAGE_ROOT:
-        problems.append(f"uhttpd.main.home={kv.get('HOME')!r} expected {USER_PAGE_ROOT!r}")
+    if kv.get("HOME") != user_page_root:
+        problems.append(f"uhttpd.main.home={kv.get('HOME')!r} expected {user_page_root!r}")
     if kv.get("CGI"):
         problems.append(f"uhttpd.main.cgi_prefix still set ({kv['CGI']!r}) — LuCI would be reachable on :80")
     if str(port_q) not in str(kv.get("ADMIN_PORT", "")):
@@ -1107,7 +1110,7 @@ def _ensure_http_split_ports(ssh, sftp, *, admin_port: int = ADMIN_HTTP_PORT) ->
         raise RuntimeError("uhttpd port split failed and was rolled back: " + "; ".join(problems))
 
     return {
-        "user_page": {"port": 80, "docroot": USER_PAGE_ROOT, "placeholder_written": placeholder_written},
+        "user_page": {"port": 80, "docroot": user_page_root, "placeholder_written": placeholder_written},
         "admin": {"port": port_q, "docroot": "/www", "cgi_prefix": "/cgi-bin", "rfc1918": True},
         "config_backup": backup,
         "verified": True,
@@ -2773,8 +2776,8 @@ def provision_openwrt(
     allow_planless_dev: bool = False,
     ssh_host_key_sha256: str | None = None,
     user_account_password: str | None = None,
-    http_split: bool = True,
-    admin_http_port: int = ADMIN_HTTP_PORT,
+    user_page_root: str | None = None,
+    admin_http_port: int | None = None,
 ) -> dict[str, Any]:
     """Configure OpenWrt after flashing, binding target backup/unit identity unless allow_planless_dev=True."""
     if profile_id not in PROFILES or not PROFILES[profile_id]["openwrt"]:
@@ -3243,10 +3246,17 @@ def provision_openwrt(
     uplink_res = _ensure_uplink_user(ssh, sftp, user_password=uplink_pw, user_name="user")
     uplink_res["password_source"] = "explicit" if user_account_password else ("root" if applied_pw else "none")
 
-    # Separate the user-facing page (:80, root) from the admin UI (LuCI on its own port).
-    http_res: dict[str, Any] = {"skipped_by_flag": True} if not http_split else _ensure_http_split_ports(
-        ssh, sftp, admin_port=admin_http_port
-    )
+    # Split :80 (user page) from the admin UI port only when the caller supplies both knobs.
+    if user_page_root and admin_http_port:
+        http_res: dict[str, Any] = _ensure_http_split_ports(
+            ssh, sftp, user_page_root=user_page_root, admin_port=int(admin_http_port)
+        )
+    else:
+        http_res = {
+            "skipped": "user_page_root/admin_http_port not configured",
+            "user_page_root": user_page_root,
+            "admin_http_port": admin_http_port,
+        }
 
     # Record provenance LAST: a failed/incomplete provisioning must never leave a stamp behind.
     stamp_res = _ensure_build_stamp(ssh, sftp, profile_id=profile_id, plan_obj=plan_obj)
@@ -3308,15 +3318,13 @@ def main() -> int:
     parser.add_argument("--ssh-host-key-sha256", help="Optional pinned SHA-256 host key hex digest for OpenWrt SSH")
     parser.add_argument("--skip-openwrt-updater", action="store_true", help="Skip installing OpenWrt in-device patch updater")
     parser.add_argument(
-        "--no-http-split",
-        action="store_true",
-        help="Keep LuCI on :80 (skip the user-page/admin port split)",
+        "--user-page-root",
+        help="Serve the user-facing page from this docroot on :80 (requires --admin-http-port)",
     )
     parser.add_argument(
         "--admin-http-port",
         type=int,
-        default=ADMIN_HTTP_PORT,
-        help=f"Port for the admin UI when --no-http-split is not used (default {ADMIN_HTTP_PORT})",
+        help="Move the admin UI (LuCI) to this port so :80 serves only the user page",
     )
     parser.add_argument(
         "--user-account-password",
@@ -3355,7 +3363,7 @@ def main() -> int:
         plan_path=plan_p,
         skip_openwrt_updater=bool(args.skip_openwrt_updater),
         user_account_password=args.user_account_password,
-        http_split=not args.no_http_split,
+        user_page_root=args.user_page_root,
         admin_http_port=args.admin_http_port,
         ssh_host_key_sha256=args.ssh_host_key_sha256,
     )

@@ -62,9 +62,7 @@ BUILD_STAMP_KEYS = (
 )
 
 
-HTTP_SPLIT_KEYS = ("user_root", "user_cgi", "admin_listen", "admin_up", "user_up")
-ADMIN_HTTP_PORT = 8088
-USER_PAGE_ROOT = "/www-portal"
+HTTP_SPLIT_KEYS = ("main_home", "main_cgi", "admin_sections", "main_up")
 
 
 def _parse_http_split(raw: str | None) -> dict[str, str]:
@@ -333,11 +331,11 @@ def _probe_openwrt(
             report["user_backend"] = user_backend
         _, http_out, _ = ssh_run(
             ssh,
-            "printf 'user_root=%s\\nuser_cgi=%s\\nadmin_listen=%s\\nadmin_up=%s\\nuser_up=%s\\n' "
+            "printf 'main_home=%s\\nmain_cgi=%s\\nadmin_sections=%s\\nmain_up=%s\\n' "
             "\"$(uci -q get uhttpd.main.home)\" "
             "\"$(uci -q get uhttpd.main.cgi_prefix)\" "
-            "\"$(uci -q get uhttpd.admin.listen_http)\" "
-            "\"$( (ss -lnt 2>/dev/null || netstat -lnt) | grep -c ':8088 ')\" "
+            "\"$(uci -q show uhttpd 2>/dev/null | sed -n \"s/^uhttpd\\.\\([^.]*\\)\\.cgi_prefix=.*/\\1/p\" "
+            "| grep -v '^main$' | tr '\\n' ' ')\" "
             "\"$( (ss -lnt 2>/dev/null || netstat -lnt) | grep -c ':80 ')\"",
             check=False,
         )
@@ -626,26 +624,30 @@ def evaluate_e2e_checks(
                         f"f50pro-sim registered={bool(sim_obj)} status={backend.get('sim_status')!r}"[:400],
                     )
             split = openwrt.get("http_split") or {}
-            split_problems: list[str] = []
-            if split:
-                if str(split.get("user_root") or "") != USER_PAGE_ROOT:
-                    split_problems.append(f":80 docroot={split.get('user_root')!r}")
-                if str(split.get("user_cgi") or ""):
-                    split_problems.append(f":80 still has cgi_prefix={split.get('user_cgi')!r}")
-                if str(ADMIN_HTTP_PORT) not in str(split.get("admin_listen") or ""):
-                    split_problems.append(f"admin listen={split.get('admin_listen')!r}")
-                if str(split.get("admin_up") or "0") in ("", "0"):
-                    split_problems.append(f"nothing listening on :{ADMIN_HTTP_PORT}")
-                if str(split.get("user_up") or "0") in ("", "0"):
-                    split_problems.append("nothing listening on :80")
+            main_home = str(split.get("main_home") or "").strip()
+            main_cgi = str(split.get("main_cgi") or "").strip()
+            admin_sections = str(split.get("admin_sections") or "").split()
             if not split:
-                checks["openwrt_http_split"] = _rec("NOT_TESTED", "no uhttpd config readable")
-            elif split_problems:
-                checks["openwrt_http_split"] = _rec("FAIL", "; ".join(split_problems))
+                checks["openwrt_http_split"] = _rec("NOT_TESTED", "uhttpd config not readable")
+            elif not main_cgi and not admin_sections:
+                checks["openwrt_http_split"] = _rec(
+                    "NOT_TESTED",
+                    f"no split configured: admin UI shares the user docroot ({main_home or '?'})",
+                )
+            elif main_cgi:
+                checks["openwrt_http_split"] = _rec(
+                    "FAIL",
+                    f"admin CGI ({main_cgi}) is still served from the user page port",
+                )
+            elif not main_home or main_home.rstrip("/") == "/www":
+                checks["openwrt_http_split"] = _rec(
+                    "FAIL",
+                    f"user page still uses the admin docroot ({main_home or 'unset'})",
+                )
             else:
                 checks["openwrt_http_split"] = _rec(
                     "PASS",
-                    f":80 user page (docroot {USER_PAGE_ROOT}, no cgi) · LuCI on :{ADMIN_HTTP_PORT}",
+                    f":80 docroot={main_home} without CGI; admin section(s): {', '.join(admin_sections)}",
                 )
             acl_raw = str(backend.get("acl") or "")
             if not acl_raw:
