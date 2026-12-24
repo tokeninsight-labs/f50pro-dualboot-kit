@@ -264,6 +264,7 @@ def test_openwrt_updater_assets_engine_allowlist_syntax_and_rollback(tmp_path: P
     with (
         patch("provision_openwrt._ensure_build_stamp", return_value={"path": "/etc/f50pro/build-stamp", "read_back_verified": True}),
         patch("provision_openwrt._ensure_uplink_user", return_value={"installed": True, "files": [], "user_account": "created_or_updated", "status": {}}),
+        patch("provision_openwrt._ensure_http_split_ports", return_value={"verified": True}),
         patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": pub_hex}),
         patch.object(po, "detect_host_platform", return_value="linux-x64"),
         patch.object(po, "wait_for_openwrt_ssh", return_value=MagicMock()),
@@ -1180,6 +1181,7 @@ def test_pass3_remediation_invariants(synthetic_env: dict[str, Path], tmp_path: 
             patch("provision_openwrt._ensure_wifi_repeater", return_value={"ok": True}),
             patch("provision_openwrt._ensure_build_stamp", return_value={"path": "/etc/f50pro/build-stamp", "read_back_verified": True}),
             patch("provision_openwrt._ensure_uplink_user", return_value={"installed": True, "files": [], "user_account": "created_or_updated", "status": {}}),
+            patch("provision_openwrt._ensure_http_split_ports", return_value={"verified": True}),
             patch("provision_openwrt.ssh_run", side_effect=lambda _s, c, **_k: (0, _misc_probe_ok("b"), "") if "MISC_BCAB=" in c else (0, "", "")),
             patch("provision_openwrt.sftp_get_bytes", return_value=b"\x00" * 16 + b"\x00" * 16),
         ):
@@ -2202,6 +2204,7 @@ console.log('JS_RUNTIME_OK');
         patch.object(po, "sftp_get_bytes", return_value=b"\x00" * 32),
         patch.object(po, "_ensure_build_stamp", return_value={"path": "/etc/f50pro/build-stamp", "read_back_verified": True}),
         patch.object(po, "_ensure_uplink_user", return_value={"installed": True, "files": [], "user_account": "created_or_updated", "status": {}}),
+        patch.object(po, "_ensure_http_split_ports", return_value={"verified": True}),
         patch.object(po, "ssh_run", side_effect=_outer_ok_ssh),
     ):
         po.provision_openwrt(profile_id="2-dual-stock-openwrt", isolate_host=False, reboot_after=False, out_dir=tmp_path / "outer_ok", allow_planless_dev=True)
