@@ -31,8 +31,8 @@ PORT = 9080
 
 
 def _wire(monkeypatch: pytest.MonkeyPatch, *, home=ROOT, cgi="", lua="", admin_sections="",
-          has_index=False, body='<body data-f50pro-user-page="1">', stock_lua="", stock_cgi="",
-          stock_idx=""):
+          has_index=False, body="", stock_lua="", stock_cgi="", stock_idx="",
+          code_root="200", code_luci80="404", code_admin="403"):
     cmds: list[str] = []
     files: dict[str, bytes] = {}
 
@@ -41,8 +41,11 @@ def _wire(monkeypatch: pytest.MonkeyPatch, *, home=ROOT, cgi="", lua="", admin_s
         if cmd.startswith("printf 'LUA="):
             return 0, f"LUA={stock_lua}\nCGI={stock_cgi}\nIDX={stock_idx}\n", ""
         if cmd.startswith("printf 'HOME="):
-            return 0, (f"HOME={home}\nCGI={cgi}\nLUA={lua}\nADMIN_PORT=0.0.0.0:{PORT}\n"
-                       f"LISTEN_ADMIN=1\nLISTEN_80=1\n"), ""
+            base = (f"HOME={home}\nCGI={cgi}\nLUA={lua}\nADMIN_PORT=0.0.0.0:{PORT}\n"
+                    f"LISTEN_ADMIN=1\nLISTEN_80=1\n")
+            if "CODE_ROOT=" in cmd:
+                base += f"CODE_ROOT={code_root}\nCODE_ADMIN={code_luci80}\nCODE_ADMIN_AT={code_admin}\n"
+            return 0, base, ""
         if "wget -q -O - http://127.0.0.1/" in cmd:
             return 0, body, ""
         if "echo HAS_INDEX" in cmd:
@@ -88,9 +91,22 @@ def test_failure_rolls_back_config(monkeypatch: pytest.MonkeyPatch) -> None:
     assert any("cp -p /etc/config/uhttpd.pre-http-split /etc/config/uhttpd" in c for c in cmds)
 
 
-def test_missing_user_page_marker_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    _wire(monkeypatch, body="<html>admin</html>")
-    with pytest.raises(RuntimeError, match="user page"):
+def test_user_page_not_answerable_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    _wire(monkeypatch, code_root="000")
+    with pytest.raises(RuntimeError, match=":80 root returned"):
+        po._ensure_http_split_ports(object(), object(), user_page_root=ROOT, admin_port=PORT)
+
+
+def test_admin_entry_point_still_reachable_on_80_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """80 上 /cgi-bin/luci 若返回 200（例如 lua_prefix 没删干净）就必须判失败。"""
+    _wire(monkeypatch, code_luci80="200")
+    with pytest.raises(RuntimeError, match="must not be reachable"):
+        po._ensure_http_split_ports(object(), object(), user_page_root=ROOT, admin_port=PORT)
+
+
+def test_admin_port_unreachable_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    _wire(monkeypatch, code_admin="000")
+    with pytest.raises(RuntimeError, match="admin UI unreachable"):
         po._ensure_http_split_ports(object(), object(), user_page_root=ROOT, admin_port=PORT)
 
 

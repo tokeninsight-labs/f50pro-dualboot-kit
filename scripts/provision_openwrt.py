@@ -1105,7 +1105,19 @@ def _ensure_http_split_ports(ssh, sftp, *, user_page_root: str, admin_port: int)
     )
     ssh_run(ssh, apply_cmds, timeout=60)
 
-    # 3) Verify: config shape + listeners + the user page actually answers on :80.
+    # 3) Verify by property, not by content: config shape + listeners + "the admin entry point is gone
+    #    from :80 but alive on its own port". Never assert on page content — the :80 page may be a
+    #    placeholder now and a real application later.
+    probe_urls = (
+        "LAN=$(uci -q get network.lan.ipaddr 2>/dev/null || echo 127.0.0.1); "
+        "code(){ if command -v curl >/dev/null 2>&1; then "
+        "curl -s -o /dev/null -m 4 -w '%{http_code}' \"$1\" 2>/dev/null || echo 000; "
+        "else wget -q -T 4 -O /dev/null \"$1\" >/dev/null 2>&1 && echo 200 || echo 404; fi; }; "
+        f"printf 'CODE_ROOT=%s\\nCODE_ADMIN=%s\\nCODE_ADMIN_AT=%s\\n' "
+        f"\"$(code http://$LAN/)\" "
+        f"\"$(code http://$LAN/cgi-bin/luci)\" "
+        f"\"$(code http://$LAN:{port}/cgi-bin/luci)\""
+    )
     checks_cmd = (
         f"printf 'HOME=%s\\nCGI=%s\\nLUA=%s\\nADMIN_PORT=%s\\nLISTEN_ADMIN=%s\\nLISTEN_80=%s\\n' "
         f"\"$(uci -q get uhttpd.main.home)\" "
@@ -1113,9 +1125,10 @@ def _ensure_http_split_ports(ssh, sftp, *, user_page_root: str, admin_port: int)
         f"\"$(uci -q get uhttpd.main.lua_prefix)\" "
         f"\"$(uci -q get uhttpd.admin.listen_http)\" "
         f"\"$( (ss -lnt 2>/dev/null || netstat -lnt) | grep -c ':{port} ')\" "
-        f"\"$( (ss -lnt 2>/dev/null || netstat -lnt) | grep -c ':80 ')\""
+        f"\"$( (ss -lnt 2>/dev/null || netstat -lnt) | grep -c ':80 ')\" ; "
+        + probe_urls
     )
-    _, raw, _ = ssh_run(ssh, checks_cmd, check=False, timeout=20)
+    _, raw, _ = ssh_run(ssh, checks_cmd, check=False, timeout=40)
     kv: dict[str, str] = {}
     for line in (raw or "").splitlines():
         if "=" in line:
@@ -1134,12 +1147,14 @@ def _ensure_http_split_ports(ssh, sftp, *, user_page_root: str, admin_port: int)
         problems.append(f"nothing listening on :{port}")
     if kv.get("LISTEN_80") in ("", "0"):
         problems.append("nothing listening on :80")
-
-    _, body, _ = ssh_run(
-        ssh, "wget -q -O - http://127.0.0.1/ 2>/dev/null | head -c 400", check=False, timeout=20
-    )
-    if USER_PAGE_MARKER not in (body or ""):
-        problems.append(f":80 does not serve the user page (no {USER_PAGE_MARKER} marker)")
+    if kv.get("CODE_ROOT") != "200":
+        problems.append(f":80 root returned HTTP {kv.get('CODE_ROOT')!r} (expected 200)")
+    if kv.get("CODE_ADMIN") not in ("404", "403"):
+        problems.append(
+            f":80/cgi-bin/luci returned HTTP {kv.get('CODE_ADMIN')!r} (expected 404: admin UI must not be reachable there)"
+        )
+    if kv.get("CODE_ADMIN_AT") not in ("200", "302", "401", "403"):
+        problems.append(f":{port}/cgi-bin/luci returned HTTP {kv.get('CODE_ADMIN_AT')!r} (admin UI unreachable)")
 
     if problems:
         # Roll back to the pre-split config so a failed attempt cannot leave the admin UI unreachable.
