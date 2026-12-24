@@ -1011,22 +1011,56 @@ USER_PAGE_PLACEHOLDER = """<!doctype html>
 
 
 def _ensure_http_split_ports(ssh, sftp, *, user_page_root: str, admin_port: int) -> dict[str, Any]:
-    """Serve the user page on :80 (root) and LuCI on :{admin_port}, with separate document roots.
+    """Serve the user page on :80 (root) and the admin UI on its own port, with separate document roots.
 
     Both the document root and the admin port are supplied by the caller: this module keeps no
     deployment-specific naming or port numbers.
 
-    Why separate roots instead of just dropping `cgi_prefix` from :80: with one shared root the
+    Why separate roots instead of just dropping the CGI options from :80: with one shared root the
     LuCI assets (`/luci-static/...`) and its index redirect stay reachable from :80, so the split is
     cosmetic. A dedicated root makes :80 unable to reach any admin file at all.
+
+    BSP differences handled here: LuCI on OpenWrt can be wired through `cgi_prefix` (modern) or
+    `lua_prefix` (older BSPs, often *both*). Whatever the current instance uses is moved to the admin
+    instance and removed from the user-page instance.
     """
     if not user_page_root or not str(user_page_root).startswith("/"):
         raise ValueError(f"user_page_root must be an absolute path, got {user_page_root!r}")
     if not (1 <= int(admin_port) <= 65535) or int(admin_port) == 80:
         raise ValueError(f"admin_port must be 1..65535 and differ from the user page port (80), got {admin_port!r}")
-    # 1) user-page root + placeholder (never overwrite a deployed page)
-    ssh_run(ssh, f"mkdir -p {user_page_root} && chmod 755 {user_page_root}", timeout=15)
-    _, has_index, _ = ssh_run(ssh, f"[ -f {user_page_root}/index.html ] && echo HAS_INDEX || echo NO_INDEX", check=False, timeout=15)
+    port = int(admin_port)
+
+    # 0) Discover how this unit exposes the admin UI today (cgi / lua / neither).
+    _, probe_raw, _ = ssh_run(
+        ssh,
+        "printf 'LUA=%s\\nCGI=%s\\nIDX=%s\\n' "
+        "\"$(uci -q get uhttpd.main.lua_prefix | head -n 1)\" "
+        "\"$(uci -q get uhttpd.main.cgi_prefix)\" "
+        "\"$(uci -q get uhttpd.main.index_page)\"",
+        check=False,
+        timeout=20,
+    )
+    discovered: dict[str, str] = {}
+    for line in (probe_raw or "").splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            discovered[key.strip()] = value.strip()
+    lua_prefix = discovered.get("LUA", "")
+    cgi_prefix = discovered.get("CGI", "")
+    admin_index = "cgi-bin/luci"
+    if lua_prefix:
+        # lua_prefix looks like '/cgi-bin/luci=/usr/lib/lua/luci/sgi/uhttpd.lua'
+        path_part = lua_prefix.split("=", 1)[0].lstrip("/")
+        if path_part:
+            admin_index = path_part
+    elif discovered.get("IDX"):
+        admin_index = discovered["IDX"].lstrip("/")
+
+    # 1) User-page root + placeholder (never overwrite a deployed page).
+    ssh_run(ssh, f"mkdir -p {_shq(user_page_root)} && chmod 755 {_shq(user_page_root)}", timeout=15)
+    _, has_index, _ = ssh_run(
+        ssh, f"[ -f {_shq(user_page_root + '/index.html')} ] && echo HAS_INDEX || echo NO_INDEX", check=False, timeout=15
+    )
     placeholder_written = False
     if "HAS_INDEX" not in (has_index or ""):
         sftp_put_bytes(
@@ -1037,43 +1071,47 @@ def _ensure_http_split_ports(ssh, sftp, *, user_page_root: str, admin_port: int)
         )
         placeholder_written = True
 
-    # 2) snapshot the current uhttpd config (rollback anchor) + apply the split
+    # 2) Snapshot the current uhttpd config (rollback anchor), then apply the split.
     backup = "/etc/config/uhttpd.pre-http-split"
-    port_q = int(admin_port)
+    admin_cmds = [
+        "uci -q delete uhttpd.admin || true",
+        "uci set uhttpd.admin=uhttpd",
+        f"uci set uhttpd.admin.listen_http='0.0.0.0:{port}'",
+        "uci set uhttpd.admin.home='/www'",
+        f"uci set uhttpd.admin.index_page={_shq(admin_index)}",
+        "uci set uhttpd.admin.ubus_prefix='/ubus'",
+        "uci set uhttpd.admin.rfc1918='1'",
+    ]
+    if lua_prefix:
+        admin_cmds.append(f"uci add_list uhttpd.admin.lua_prefix={_shq(lua_prefix)}")
+    if cgi_prefix:
+        admin_cmds.append(f"uci set uhttpd.admin.cgi_prefix={_shq(cgi_prefix)}")
     apply_cmds = " && ".join(
         [
             f"[ -f {backup} ] || cp -p /etc/config/uhttpd {backup}",
-            # :80 — user page only, no cgi prefix at all
+            # :80 — user page only: every admin entry point removed (tolerate keys that do not exist)
             "uci set uhttpd.main=uhttpd",
-            f"uci set uhttpd.main.home='{user_page_root}'",
+            f"uci set uhttpd.main.home={_shq(user_page_root)}",
             "uci set uhttpd.main.listen_http='0.0.0.0:80'",
-            "uci -q delete uhttpd.main.listen_https",
             "uci set uhttpd.main.index_page='index.html'",
             "uci set uhttpd.main.ubus_prefix='/ubus'",
-            "uci -q delete uhttpd.main.cgi_prefix",
-            # :ADMIN_PORT — LuCI, restricted to private networks
-            "uci -q delete uhttpd.admin",
-            "uci set uhttpd.admin=uhttpd",
-            f"uci set uhttpd.admin.listen_http='0.0.0.0:{port_q}'",
-            "uci set uhttpd.admin.home='/www'",
-            "uci set uhttpd.admin.cgi_prefix='/cgi-bin'",
-            "uci set uhttpd.admin.index_page='cgi-bin/luci'",
-            "uci set uhttpd.admin.ubus_prefix='/ubus'",
-            "uci set uhttpd.admin.rfc1918='1'",
-            "uci commit uhttpd",
-            "/etc/init.d/uhttpd restart",
+            "uci -q delete uhttpd.main.cgi_prefix || true",
+            "uci -q delete uhttpd.main.lua_prefix || true",
         ]
+        + admin_cmds
+        + ["uci commit uhttpd", "/etc/init.d/uhttpd restart"]
     )
     ssh_run(ssh, apply_cmds, timeout=60)
 
-    # 3) verify: config shape + listeners + the user page actually answers on :80
+    # 3) Verify: config shape + listeners + the user page actually answers on :80.
     checks_cmd = (
-        f"printf 'HOME=%s\\nCGI=%s\\nADMIN_PORT=%s\\nLISTEN_ADMIN=%s\\nLISTEN_80=%s\\n' "
+        f"printf 'HOME=%s\\nCGI=%s\\nLUA=%s\\nADMIN_PORT=%s\\nLISTEN_ADMIN=%s\\nLISTEN_80=%s\\n' "
         f"\"$(uci -q get uhttpd.main.home)\" "
         f"\"$(uci -q get uhttpd.main.cgi_prefix)\" "
+        f"\"$(uci -q get uhttpd.main.lua_prefix)\" "
         f"\"$(uci -q get uhttpd.admin.listen_http)\" "
-        f"\"$( (ss -lnt 2>/dev/null || netstat -lnt) | grep -c ':{port_q} ' )\" "
-        f"\"$( (ss -lnt 2>/dev/null || netstat -lnt) | grep -c ':80 ' )\""
+        f"\"$( (ss -lnt 2>/dev/null || netstat -lnt) | grep -c ':{port} ')\" "
+        f"\"$( (ss -lnt 2>/dev/null || netstat -lnt) | grep -c ':80 ')\""
     )
     _, raw, _ = ssh_run(ssh, checks_cmd, check=False, timeout=20)
     kv: dict[str, str] = {}
@@ -1085,16 +1123,18 @@ def _ensure_http_split_ports(ssh, sftp, *, user_page_root: str, admin_port: int)
     if kv.get("HOME") != user_page_root:
         problems.append(f"uhttpd.main.home={kv.get('HOME')!r} expected {user_page_root!r}")
     if kv.get("CGI"):
-        problems.append(f"uhttpd.main.cgi_prefix still set ({kv['CGI']!r}) — LuCI would be reachable on :80")
-    if str(port_q) not in str(kv.get("ADMIN_PORT", "")):
-        problems.append(f"uhttpd.admin.listen_http={kv.get('ADMIN_PORT')!r} does not carry port {port_q}")
+        problems.append(f"uhttpd.main.cgi_prefix still set ({kv['CGI']!r}) — admin UI would be reachable on :80")
+    if kv.get("LUA"):
+        problems.append(f"uhttpd.main.lua_prefix still set ({kv['LUA']!r}) — admin UI would be reachable on :80")
+    if str(port) not in str(kv.get("ADMIN_PORT", "")):
+        problems.append(f"uhttpd.admin.listen_http={kv.get('ADMIN_PORT')!r} does not carry port {port}")
     if kv.get("LISTEN_ADMIN") in ("", "0"):
-        problems.append(f"nothing listening on :{port_q}")
+        problems.append(f"nothing listening on :{port}")
     if kv.get("LISTEN_80") in ("", "0"):
         problems.append("nothing listening on :80")
 
     _, body, _ = ssh_run(
-        ssh, f"wget -q -O - http://127.0.0.1/ 2>/dev/null | head -c 400", check=False, timeout=20
+        ssh, "wget -q -O - http://127.0.0.1/ 2>/dev/null | head -c 400", check=False, timeout=20
     )
     if USER_PAGE_MARKER not in (body or ""):
         problems.append(f":80 does not serve the user page (no {USER_PAGE_MARKER} marker)")
@@ -1103,7 +1143,9 @@ def _ensure_http_split_ports(ssh, sftp, *, user_page_root: str, admin_port: int)
         # Roll back to the pre-split config so a failed attempt cannot leave the admin UI unreachable.
         ssh_run(
             ssh,
-            f"[ -f {backup} ] && cp -p {backup} /etc/config/uhttpd && uci commit uhttpd; /etc/init.d/uhttpd restart",
+            "uci revert uhttpd; "
+            f"[ -f {backup} ] && cp -p {backup} /etc/config/uhttpd; "
+            "/etc/init.d/uhttpd restart",
             check=False,
             timeout=40,
         )
@@ -1111,7 +1153,13 @@ def _ensure_http_split_ports(ssh, sftp, *, user_page_root: str, admin_port: int)
 
     return {
         "user_page": {"port": 80, "docroot": user_page_root, "placeholder_written": placeholder_written},
-        "admin": {"port": port_q, "docroot": "/www", "cgi_prefix": "/cgi-bin", "rfc1918": True},
+        "admin": {
+            "port": port,
+            "docroot": "/www",
+            "entry": "lua_prefix" if lua_prefix else ("cgi_prefix" if cgi_prefix else "none"),
+            "index_page": admin_index,
+            "rfc1918": True,
+        },
         "config_backup": backup,
         "verified": True,
     }

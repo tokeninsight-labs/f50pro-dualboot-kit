@@ -30,15 +30,19 @@ ROOT = "/srv/user-page"
 PORT = 9080
 
 
-def _wire(monkeypatch: pytest.MonkeyPatch, *, home=ROOT, cgi="", admin_sections="",
-          has_index=False, body='<body data-f50pro-user-page="1">'):
+def _wire(monkeypatch: pytest.MonkeyPatch, *, home=ROOT, cgi="", lua="", admin_sections="",
+          has_index=False, body='<body data-f50pro-user-page="1">', stock_lua="", stock_cgi="",
+          stock_idx=""):
     cmds: list[str] = []
     files: dict[str, bytes] = {}
 
     def _ssh_run(_c, cmd, **_kw):
         cmds.append(cmd)
+        if cmd.startswith("printf 'LUA="):
+            return 0, f"LUA={stock_lua}\nCGI={stock_cgi}\nIDX={stock_idx}\n", ""
         if cmd.startswith("printf 'HOME="):
-            return 0, f"HOME={home}\nCGI={cgi}\nADMIN_PORT=0.0.0.0:{PORT}\nLISTEN_ADMIN=1\nLISTEN_80=1\n", ""
+            return 0, (f"HOME={home}\nCGI={cgi}\nLUA={lua}\nADMIN_PORT=0.0.0.0:{PORT}\n"
+                       f"LISTEN_ADMIN=1\nLISTEN_80=1\n"), ""
         if "wget -q -O - http://127.0.0.1/" in cmd:
             return 0, body, ""
         if "echo HAS_INDEX" in cmd:
@@ -118,7 +122,7 @@ def test_verify_fails_when_cgi_still_on_user_port() -> None:
     checks = _checks(dict(BASE, http_split={"main_home": "/srv/user-page", "main_cgi": "/cgi-bin", "admin_sections": "admin", "main_up": "1"}))
     rec = checks["openwrt_http_split"]
     assert rec["status"] == "FAIL"
-    assert "CGI" in rec["detail"]
+    assert "admin entry point" in rec["detail"] and "/cgi-bin" in rec["detail"]
 
 
 def test_verify_fails_when_user_page_shares_admin_docroot() -> None:
@@ -135,3 +139,46 @@ def test_verify_not_tested_without_split() -> None:
 
 def test_verify_not_tested_without_probe_data() -> None:
     assert _checks(dict(BASE))["openwrt_http_split"]["status"] == "NOT_TESTED"
+
+
+# ---------------------------------------------------------------- BSP 差异（lua_prefix）
+def test_moves_lua_prefix_to_admin_and_removes_it_from_user_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    """这台 BSP 的 LuCI 走 lua_prefix（同时还带 cgi_prefix）：两个都必须从 :80 移走。"""
+    cmds, _files = _wire(
+        monkeypatch,
+        stock_lua="/cgi-bin/luci=/usr/lib/lua/luci/sgi/uhttpd.lua",
+        stock_cgi="/cgi-bin",
+    )
+    res = po._ensure_http_split_ports(object(), object(), user_page_root=ROOT, admin_port=PORT)
+    apply_cmd = next(c for c in cmds if "uci commit uhttpd" in c)
+    assert "uci -q delete uhttpd.main.lua_prefix || true" in apply_cmd
+    assert "uci -q delete uhttpd.main.cgi_prefix || true" in apply_cmd
+    assert "uci add_list uhttpd.admin.lua_prefix='/cgi-bin/luci=/usr/lib/lua/luci/sgi/uhttpd.lua'" in apply_cmd
+    assert "uci set uhttpd.admin.cgi_prefix='/cgi-bin'" in apply_cmd
+    assert "uci set uhttpd.admin.index_page='cgi-bin/luci'" in apply_cmd
+    assert res["admin"]["entry"] == "lua_prefix"
+
+
+def test_admin_section_created_when_stock_had_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    cmds, _files = _wire(monkeypatch)  # 无 lua、无 cgi（纯净的 :80）
+    res = po._ensure_http_split_ports(object(), object(), user_page_root=ROOT, admin_port=PORT)
+    apply_cmd = next(c for c in cmds if "uci commit uhttpd" in c)
+    assert "uci -q delete uhttpd.admin || true" in apply_cmd
+    assert "uci set uhttpd.admin=uhttpd" in apply_cmd
+    assert res["admin"]["entry"] == "none"
+
+
+def test_verify_fails_when_lua_prefix_still_on_user_port() -> None:
+    checks = _checks(dict(BASE, http_split={
+        "main_home": "/www-portal", "main_cgi": "", "main_lua": "/cgi-bin/luci=/usr/lib/lua/luci/sgi/uhttpd.lua",
+        "admin_sections": "", "main_up": "1"}))
+    rec = checks["openwrt_http_split"]
+    assert rec["status"] == "FAIL"
+    assert "lua" in rec["detail"].lower() or "admin entry point" in rec["detail"]
+
+
+def test_verify_passes_when_admin_uses_lua_prefix() -> None:
+    checks = _checks(dict(BASE, http_split={
+        "main_home": "/www-portal", "main_cgi": "", "main_lua": "",
+        "admin_sections": "admin", "main_up": "1"}))
+    assert checks["openwrt_http_split"]["status"] == "PASS"

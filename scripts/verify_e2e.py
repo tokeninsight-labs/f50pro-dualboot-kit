@@ -62,7 +62,7 @@ BUILD_STAMP_KEYS = (
 )
 
 
-HTTP_SPLIT_KEYS = ("main_home", "main_cgi", "admin_sections", "main_up")
+HTTP_SPLIT_KEYS = ("main_home", "main_cgi", "main_lua", "admin_sections", "main_up")
 
 
 def _parse_http_split(raw: str | None) -> dict[str, str]:
@@ -331,10 +331,11 @@ def _probe_openwrt(
             report["user_backend"] = user_backend
         _, http_out, _ = ssh_run(
             ssh,
-            "printf 'main_home=%s\\nmain_cgi=%s\\nadmin_sections=%s\\nmain_up=%s\\n' "
+            "printf 'main_home=%s\\nmain_cgi=%s\\nmain_lua=%s\\nadmin_sections=%s\\nmain_up=%s\\n' "
             "\"$(uci -q get uhttpd.main.home)\" "
             "\"$(uci -q get uhttpd.main.cgi_prefix)\" "
-            "\"$(uci -q show uhttpd 2>/dev/null | sed -n \"s/^uhttpd\\.\\([^.]*\\)\\.cgi_prefix=.*/\\1/p\" "
+            "\"$(uci -q get uhttpd.main.lua_prefix | head -n 1)\" "
+            "\"$(uci show uhttpd 2>/dev/null | grep -E '\\.(cgi_prefix|lua_prefix)=' | cut -d. -f2 | sort -u "
             "| grep -v '^main$' | tr '\\n' ' ')\" "
             "\"$( (ss -lnt 2>/dev/null || netstat -lnt) | grep -c ':80 ')\"",
             check=False,
@@ -626,18 +627,20 @@ def evaluate_e2e_checks(
             split = openwrt.get("http_split") or {}
             main_home = str(split.get("main_home") or "").strip()
             main_cgi = str(split.get("main_cgi") or "").strip()
+            main_lua = str(split.get("main_lua") or "").strip()
             admin_sections = str(split.get("admin_sections") or "").split()
             if not split:
                 checks["openwrt_http_split"] = _rec("NOT_TESTED", "uhttpd config not readable")
-            elif not main_cgi and not admin_sections:
+            elif not main_cgi and not main_lua and not admin_sections:
                 checks["openwrt_http_split"] = _rec(
                     "NOT_TESTED",
                     f"no split configured: admin UI shares the user docroot ({main_home or '?'})",
                 )
-            elif main_cgi:
+            elif main_cgi or main_lua:
+                entry = main_cgi or main_lua
                 checks["openwrt_http_split"] = _rec(
                     "FAIL",
-                    f"admin CGI ({main_cgi}) is still served from the user page port",
+                    f"admin entry point ({entry}) is still served from the user page port",
                 )
             elif not main_home or main_home.rstrip("/") == "/www":
                 checks["openwrt_http_split"] = _rec(
