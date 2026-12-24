@@ -1080,7 +1080,9 @@ def _ensure_http_split_ports(ssh, sftp, *, user_page_root: str, admin_port: int)
         "uci set uhttpd.admin.home='/www'",
         f"uci set uhttpd.admin.index_page={_shq(admin_index)}",
         "uci set uhttpd.admin.ubus_prefix='/ubus'",
+        # BSP 差异：有的用 rfc1918，有的用 rfc1918_filter，两个都设（谁认哪个都生效）
         "uci set uhttpd.admin.rfc1918='1'",
+        "uci set uhttpd.admin.rfc1918_filter='1'",
     ]
     if lua_prefix:
         admin_cmds.append(f"uci add_list uhttpd.admin.lua_prefix={_shq(lua_prefix)}")

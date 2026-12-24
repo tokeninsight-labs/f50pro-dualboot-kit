@@ -188,3 +188,10 @@ def test_acl_that_allows_network_write_fails() -> None:
     checks = _checks(dict(BASE, user_backend={"uplink_dir": "1", "uplink_obj": "f50pro-uplink", "sim_obj": "f50pro-sim", "acl": json.dumps(bad)}))
     assert checks["openwrt_uplink_acl"]["status"] == "FAIL"
     assert "write.uci" in checks["openwrt_uplink_acl"]["detail"]
+
+
+def test_installer_sets_rpcd_password_pointer() -> None:
+    """rpcd login 段缺 password 指针时，user 登录会一律 Permission denied（真机踩过）。"""
+    text = (ASSET_DIR / "install.sh").read_text(encoding="utf-8")
+    assert 'rpcd.${USER_NAME}_acl.password=\\$p\\$${USER_NAME}' in text
+    assert 'uci set "rpcd.${USER_NAME}_acl.username=${USER_NAME}"' in text

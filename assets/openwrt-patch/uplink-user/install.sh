@@ -83,6 +83,9 @@ else
     uci -q delete "rpcd.${USER_NAME}_acl" >/dev/null 2>&1 || true
     uci set "rpcd.${USER_NAME}_acl=login"
     uci set "rpcd.${USER_NAME}_acl.username=${USER_NAME}"
+    # 关键：rpcd 的 login 段必须有 password 指针，否则 session.login 一律 Permission denied。
+    #   $p$<账户名> = "用 /etc/shadow 里该账户的口令"
+    uci set "rpcd.${USER_NAME}_acl.password=\$p\$${USER_NAME}"
     uci add_list "rpcd.${USER_NAME}_acl.read=f50pro-user"
     uci add_list "rpcd.${USER_NAME}_acl.write=f50pro-user"
     uci commit rpcd
