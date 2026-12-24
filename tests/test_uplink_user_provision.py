@@ -195,3 +195,53 @@ def test_installer_sets_rpcd_password_pointer() -> None:
     text = (ASSET_DIR / "install.sh").read_text(encoding="utf-8")
     assert 'rpcd.${USER_NAME}_acl.password=\\$p\\$${USER_NAME}' in text
     assert 'uci set "rpcd.${USER_NAME}_acl.username=${USER_NAME}"' in text
+
+
+# ---------------------------------------------------------------- L2TP 依赖（本地 apk extract）
+def test_l2tp_deps_skip_when_already_present(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def _ssh_run(_c, cmd, **_k):
+        calls.append(cmd)
+        return 0, "L2TP_DEPS_OK=1\n", ""
+
+    monkeypatch.setattr(po, "ssh_run", _ssh_run)
+    res = po._ensure_l2tp_deps(object(), object(), pkg_dir=tmp_path)
+    assert res == {"installed": False, "already_present": True}
+    assert not any("apk extract" in c for c in calls)
+
+
+def test_l2tp_deps_skips_without_pkg_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(po, "ssh_run", lambda *_a, **_k: (0, "L2TP_DEPS_OK=0\n", ""))
+    res = po._ensure_l2tp_deps(object(), object(), pkg_dir=None)
+    assert res["installed"] is False and res["skipped"] == "no_l2tp_pkg_dir"
+
+
+def test_l2tp_deps_installs_via_apk_extract(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    (tmp_path / "xl2tpd-1.3.18-r2.apk").write_bytes(b"PKG-XL2TPD")
+    (tmp_path / "ppp-mod-pppol2tp-2.5.2-r5.apk").write_bytes(b"PKG-PPPOL2TP")
+    state = {"present": False}
+    calls: list[str] = []
+    put: list[tuple[str, bytes]] = []
+
+    def _ssh_run(_c, cmd, **_k):
+        calls.append(cmd)
+        if "L2TP_DEPS_OK" in cmd:
+            return 0, f"L2TP_DEPS_OK={1 if state['present'] else 0}\n", ""
+        if "apk extract" in cmd:
+            state["present"] = True
+        return 0, "", ""
+
+    monkeypatch.setattr(po, "ssh_run", _ssh_run)
+    monkeypatch.setattr(po, "sftp_put_bytes", lambda _s, data, remote, **k: put.append((remote, data)))
+    res = po._ensure_l2tp_deps(object(), object(), pkg_dir=tmp_path)
+    assert res["installed"] is True
+    assert {p for p, _ in put} == {"/tmp/xl2tpd-1.3.18-r2.apk", "/tmp/ppp-mod-pppol2tp-2.5.2-r5.apk"}
+    extract = next(c for c in calls if "apk extract" in c)
+    assert "--allow-untrusted" in extract and "cd /" in extract
+
+
+def test_l2tp_deps_missing_files_raise(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(po, "ssh_run", lambda *_a, **_k: (0, "L2TP_DEPS_OK=0\n", ""))
+    with pytest.raises(FileNotFoundError, match="L2TP packages not found"):
+        po._ensure_l2tp_deps(object(), object(), pkg_dir=tmp_path)

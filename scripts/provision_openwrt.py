@@ -1010,6 +1010,57 @@ USER_PAGE_PLACEHOLDER = """<!doctype html>
 """
 
 
+L2TP_DEP_PROBE = (
+    "ok=1; "
+    "command -v xl2tpd >/dev/null 2>&1 || ok=0; "
+    "command -v xl2tpd-control >/dev/null 2>&1 || ok=0; "
+    "command -v pppd >/dev/null 2>&1 || ok=0; "
+    "ls /usr/lib/pppd/*/pppol2tp.so >/dev/null 2>&1 || ok=0; "
+    "echo L2TP_DEPS_OK=$ok"
+)
+
+
+def _l2tp_deps_present(ssh) -> bool:
+    _, out, _ = ssh_run(ssh, L2TP_DEP_PROBE, check=False, timeout=20)
+    return "L2TP_DEPS_OK=1" in (out or "")
+
+
+def _ensure_l2tp_deps(ssh, sftp, *, pkg_dir: Path | None = None) -> dict[str, Any]:
+    """Install xl2tpd + pppol2tp plugin from local .apk files (no package manager network needed).
+
+    OpenWrt 25.12 ships `apk` (not opkg) and the image has no configured feeds, so the only reliable
+    path is `apk extract` from local package files: it installs the payload without dependency
+    resolution (the declared kmod-pppol2tp is already built into this kernel: CONFIG_PPPOL2TP=y).
+    """
+    if _l2tp_deps_present(ssh):
+        return {"installed": False, "already_present": True}
+    if pkg_dir is None:
+        return {"installed": False, "skipped": "no_l2tp_pkg_dir"}
+    d = Path(pkg_dir)
+    files = sorted(d.glob("xl2tpd-*.apk")) + sorted(d.glob("ppp-mod-pppol2tp-*.apk"))
+    if len(files) < 2:
+        raise FileNotFoundError(
+            f"L2TP packages not found under {d} (need xl2tpd-*.apk and ppp-mod-pppol2tp-*.apk)"
+        )
+    remote_paths: list[str] = []
+    for f in files:
+        data = f.read_bytes()
+        if not data:
+            raise ValueError(f"empty package file: {f}")
+        remote = f"/tmp/{f.name}"
+        sftp_put_bytes(sftp, data, remote, mode=0o644)
+        remote_paths.append(remote)
+    ssh_run(
+        ssh,
+        "cd / && apk extract --allow-untrusted " + " ".join(_shq(p) for p in remote_paths)
+        + " >/dev/null && rm -f " + " ".join(_shq(p) for p in remote_paths),
+        timeout=120,
+    )
+    if not _l2tp_deps_present(ssh):
+        raise RuntimeError("L2TP dependencies still missing after apk extract (xl2tpd / pppol2tp.so)")
+    return {"installed": True, "packages": [f.name for f in files], "source": str(d)}
+
+
 def _ensure_http_split_ports(ssh, sftp, *, user_page_root: str, admin_port: int) -> dict[str, Any]:
     """Serve the user page on :80 (root) and the admin UI on its own port, with separate document roots.
 
@@ -2867,6 +2918,7 @@ def provision_openwrt(
     user_account_password: str | None = None,
     user_page_root: str | None = None,
     admin_http_port: int | None = None,
+    l2tp_pkg_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Configure OpenWrt after flashing, binding target backup/unit identity unless allow_planless_dev=True."""
     if profile_id not in PROFILES or not PROFILES[profile_id]["openwrt"]:
@@ -3354,6 +3406,9 @@ def provision_openwrt(
         uplink_res = _ensure_uplink_user(ssh_final, sftp_final, user_password=uplink_pw, user_name="user")
         uplink_res["password_source"] = "explicit" if user_account_password else ("root" if applied_pw else "none")
 
+        # L2TP outer layer needs xl2tpd + pppol2tp.so; install from local .apk when not present.
+        l2tp_res = _ensure_l2tp_deps(ssh_final, sftp_final, pkg_dir=l2tp_pkg_dir)
+
         # Split :80 (user page) from the admin UI port only when the caller supplies both knobs.
         if user_page_root and admin_http_port:
             http_res: dict[str, Any] = _ensure_http_split_ports(
@@ -3382,6 +3437,7 @@ def provision_openwrt(
         "build_stamp": stamp_res,
         "uplink_user": uplink_res,
         "http_split": http_res,
+        "l2tp_deps": l2tp_res,
         "wifi_repeater": repeater_res,
         "openwrt_updater": updater_res,
         "modular_openwrt": modular_info,
@@ -3437,6 +3493,11 @@ def main() -> int:
         help="Move the admin UI (LuCI) to this port so :80 serves only the user page",
     )
     parser.add_argument(
+        "--l2tp-pkg-dir",
+        type=Path,
+        help="Directory with local xl2tpd-*.apk and ppp-mod-pppol2tp-*.apk (installed via apk extract)",
+    )
+    parser.add_argument(
         "--user-account-password",
         help="Password for the restricted user account (default: the root password applied in this run)",
     )
@@ -3473,6 +3534,7 @@ def main() -> int:
         plan_path=plan_p,
         skip_openwrt_updater=bool(args.skip_openwrt_updater),
         user_account_password=args.user_account_password,
+        l2tp_pkg_dir=args.l2tp_pkg_dir,
         user_page_root=args.user_page_root,
         admin_http_port=args.admin_http_port,
         ssh_host_key_sha256=args.ssh_host_key_sha256,
