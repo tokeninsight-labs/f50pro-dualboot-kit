@@ -652,6 +652,8 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
             plan_path=out_dir / "flash_plan.json",
             skip_openwrt_updater=bool(getattr(args, "skip_openwrt_updater", False)),
             ssh_host_key_sha256=pre_auth_ctx.ssh_host_key_sha256,
+            user_page_root=getattr(args, "user_page_root", None),
+            admin_http_port=getattr(args, "admin_http_port", None),
         )
         steps["device_mutations"].append("provision_openwrt_ssh")
         if not args.no_host_isolate:
@@ -876,6 +878,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ow.add_argument("--secrets-stdin", action="store_true", help="Read JSON credentials from stdin instead of argv")
     p_ow.add_argument("--ssh-host-key-sha256", help="Pinned SSH server host key SHA-256 hex digest")
     p_ow.add_argument("--skip-openwrt-updater", action="store_true", help="Skip installing OpenWrt in-device patch updater")
+    p_ow.add_argument("--user-page-root", help="Serve a user-facing page from this docroot on :80 (needs --admin-http-port)")
+    p_ow.add_argument("--admin-http-port", type=int, help="Move the admin UI (LuCI) to this port")
 
     p_an = sub.add_parser("provision-android", help="Provision Magisk + UFI-TOOLS on Android _a")
     p_an.add_argument("--plan", type=Path, required=True)
@@ -1207,6 +1211,8 @@ def main(argv: list[str] | None = None) -> int:
             plan_path=_rel(args.plan) if getattr(args, "plan", None) else None,
             credentials_file=_rel(args.credentials_file) if getattr(args, "credentials_file", None) else None,
             skip_openwrt_updater=bool(getattr(args, "skip_openwrt_updater", False)),
+            user_page_root=getattr(args, "user_page_root", None),
+            admin_http_port=getattr(args, "admin_http_port", None),
             ssh_host_key_sha256=getattr(args, "ssh_host_key_sha256", None),
         )
     elif cmd == "provision-android":
