@@ -62,6 +62,26 @@ BUILD_STAMP_KEYS = (
 )
 
 
+HTTP_SPLIT_KEYS = ("user_root", "user_cgi", "admin_listen", "admin_up", "user_up")
+ADMIN_HTTP_PORT = 8088
+USER_PAGE_ROOT = "/www-portal"
+
+
+def _parse_http_split(raw: str | None) -> dict[str, str]:
+    """Parse the port-split probe; return {} unless it carries that probe's own keys."""
+    fields: dict[str, str] = {}
+    for line in (raw or "").splitlines():
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key in HTTP_SPLIT_KEYS:
+            fields[key] = value.strip()
+    if not fields or not any(fields.get(k) for k in HTTP_SPLIT_KEYS):
+        return {}
+    return fields
+
+
 USER_BACKEND_KEYS = (
     "uplink_obj",
     "sim_obj",
@@ -311,6 +331,19 @@ def _probe_openwrt(
         user_backend = _parse_user_backend(back_out)
         if user_backend:
             report["user_backend"] = user_backend
+        _, http_out, _ = ssh_run(
+            ssh,
+            "printf 'user_root=%s\\nuser_cgi=%s\\nadmin_listen=%s\\nadmin_up=%s\\nuser_up=%s\\n' "
+            "\"$(uci -q get uhttpd.main.home)\" "
+            "\"$(uci -q get uhttpd.main.cgi_prefix)\" "
+            "\"$(uci -q get uhttpd.admin.listen_http)\" "
+            "\"$( (ss -lnt 2>/dev/null || netstat -lnt) | grep -c ':8088 ')\" "
+            "\"$( (ss -lnt 2>/dev/null || netstat -lnt) | grep -c ':80 ')\"",
+            check=False,
+        )
+        http_split = _parse_http_split(http_out)
+        if http_split:
+            report["http_split"] = http_split
         if check_openclash:
             oc_rc, oc_out, _ = ssh_run(
                 ssh,
@@ -496,7 +529,7 @@ def evaluate_e2e_checks(
         checks["openwrt_slot_b"] = _rec("NOT_APPLICABLE", "Profile does not include OpenWrt")
         checks["openwrt_luci"] = _rec("NOT_APPLICABLE", "Profile does not include OpenWrt")
         checks["openwrt_build_stamp"] = _rec("NOT_APPLICABLE", "Profile does not include OpenWrt")
-        for _k in ("openwrt_uplink_ubus", "openwrt_sim_ubus", "openwrt_uplink_acl"):
+        for _k in ("openwrt_uplink_ubus", "openwrt_sim_ubus", "openwrt_uplink_acl", "openwrt_http_split"):
             checks[_k] = _rec("NOT_APPLICABLE", "Profile does not include OpenWrt")
         checks["openclash_9090"] = _rec("NOT_APPLICABLE", "Profile does not include OpenWrt")
     elif not test_ow:
@@ -504,7 +537,7 @@ def evaluate_e2e_checks(
         checks["openwrt_slot_b"] = _rec("NOT_TESTED", f"Target is currently booted into Android {expected_android_slot}")
         checks["openwrt_luci"] = _rec("NOT_TESTED", f"Target is currently booted into Android {expected_android_slot}")
         checks["openwrt_build_stamp"] = _rec("NOT_TESTED", "Inactive slot")
-        for _k in ("openwrt_uplink_ubus", "openwrt_sim_ubus", "openwrt_uplink_acl"):
+        for _k in ("openwrt_uplink_ubus", "openwrt_sim_ubus", "openwrt_uplink_acl", "openwrt_http_split"):
             checks[_k] = _rec("NOT_TESTED", "Inactive slot")
         checks["openclash_9090"] = _rec("NOT_TESTED" if check_openclash else "NOT_APPLICABLE", "Inactive slot")
     else:
@@ -514,7 +547,7 @@ def evaluate_e2e_checks(
             checks["openwrt_slot_b"] = _rec("FAIL", "OpenWrt SSH unavailable")
             checks["openwrt_luci"] = _rec("FAIL", "OpenWrt unreachable")
             checks["openwrt_build_stamp"] = _rec("FAIL", "OpenWrt unreachable")
-            for _k in ("openwrt_uplink_ubus", "openwrt_sim_ubus", "openwrt_uplink_acl"):
+            for _k in ("openwrt_uplink_ubus", "openwrt_sim_ubus", "openwrt_uplink_acl", "openwrt_http_split"):
                 checks[_k] = _rec("FAIL", "OpenWrt unreachable")
             checks["openclash_9090"] = _rec("FAIL" if check_openclash else "NOT_APPLICABLE", "OpenWrt unreachable")
         else:
@@ -592,6 +625,28 @@ def evaluate_e2e_checks(
                         "FAIL",
                         f"f50pro-sim registered={bool(sim_obj)} status={backend.get('sim_status')!r}"[:400],
                     )
+            split = openwrt.get("http_split") or {}
+            split_problems: list[str] = []
+            if split:
+                if str(split.get("user_root") or "") != USER_PAGE_ROOT:
+                    split_problems.append(f":80 docroot={split.get('user_root')!r}")
+                if str(split.get("user_cgi") or ""):
+                    split_problems.append(f":80 still has cgi_prefix={split.get('user_cgi')!r}")
+                if str(ADMIN_HTTP_PORT) not in str(split.get("admin_listen") or ""):
+                    split_problems.append(f"admin listen={split.get('admin_listen')!r}")
+                if str(split.get("admin_up") or "0") in ("", "0"):
+                    split_problems.append(f"nothing listening on :{ADMIN_HTTP_PORT}")
+                if str(split.get("user_up") or "0") in ("", "0"):
+                    split_problems.append("nothing listening on :80")
+            if not split:
+                checks["openwrt_http_split"] = _rec("NOT_TESTED", "no uhttpd config readable")
+            elif split_problems:
+                checks["openwrt_http_split"] = _rec("FAIL", "; ".join(split_problems))
+            else:
+                checks["openwrt_http_split"] = _rec(
+                    "PASS",
+                    f":80 user page (docroot {USER_PAGE_ROOT}, no cgi) · LuCI on :{ADMIN_HTTP_PORT}",
+                )
             acl_raw = str(backend.get("acl") or "")
             if not acl_raw:
                 checks["openwrt_uplink_acl"] = _rec("NOT_TESTED", "no /usr/share/rpcd/acl.d/f50pro-user.json")

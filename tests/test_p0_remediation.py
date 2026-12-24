@@ -467,6 +467,7 @@ def test_p0_4_no_forced_permanent_rndis_and_safe_usb_mode_transition(
         patch("provision_openwrt.ssh_run", side_effect=spy_ncm),
         patch("provision_openwrt._ensure_build_stamp", return_value={"path": "/etc/f50pro/build-stamp", "read_back_verified": True}),
         patch("provision_openwrt._ensure_uplink_user", return_value={"installed": True, "files": [], "user_account": "created_or_updated", "status": {}}),
+        patch("provision_openwrt._ensure_http_split_ports", return_value={"verified": True}),
         patch("provision_openwrt._ensure_board6_card_patch", return_value="card_sha"),
         patch("provision_openwrt._ensure_capacity_ui", return_value={"ui": "ok"}),
         patch("provision_openwrt._ensure_5s_buttons", return_value={"long_action": "system-switch"}),
@@ -497,6 +498,7 @@ def test_p0_4_no_forced_permanent_rndis_and_safe_usb_mode_transition(
     with (
         patch("provision_openwrt._ensure_build_stamp", return_value={"path": "/etc/f50pro/build-stamp", "read_back_verified": True}),
         patch("provision_openwrt._ensure_uplink_user", return_value={"installed": True, "files": [], "user_account": "created_or_updated", "status": {}}),
+        patch("provision_openwrt._ensure_http_split_ports", return_value={"verified": True}),
         patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch("provision_openwrt.detect_host_platform", return_value="win64"),
         patch("provision_openwrt.wait_for_openwrt_ssh", side_effect=lambda *a, **k: next(ssh_seq)),
@@ -537,6 +539,7 @@ def test_p0_4_no_forced_permanent_rndis_and_safe_usb_mode_transition(
     with (
         patch("provision_openwrt._ensure_build_stamp", return_value={"path": "/etc/f50pro/build-stamp", "read_back_verified": True}),
         patch("provision_openwrt._ensure_uplink_user", return_value={"installed": True, "files": [], "user_account": "created_or_updated", "status": {}}),
+        patch("provision_openwrt._ensure_http_split_ports", return_value={"verified": True}),
         patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch("provision_openwrt.detect_host_platform", return_value="win64"),
         patch("provision_openwrt.wait_for_openwrt_ssh", side_effect=_wait_then_timeout),
@@ -569,6 +572,7 @@ def test_p0_4_no_forced_permanent_rndis_and_safe_usb_mode_transition(
     with (
         patch("provision_openwrt._ensure_build_stamp", return_value={"path": "/etc/f50pro/build-stamp", "read_back_verified": True}),
         patch("provision_openwrt._ensure_uplink_user", return_value={"installed": True, "files": [], "user_account": "created_or_updated", "status": {}}),
+        patch("provision_openwrt._ensure_http_split_ports", return_value={"verified": True}),
         patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch("provision_openwrt.detect_host_platform", return_value="win64"),
         patch("provision_openwrt.wait_for_openwrt_ssh", side_effect=lambda *a, **k: next(seq3)),
@@ -658,6 +662,7 @@ def test_p0_5_auth_context_verify_verdicts_and_preflight_gate(
         patch("provision_openwrt.time.sleep"),
         patch("provision_openwrt._ensure_build_stamp", return_value={"path": "/etc/f50pro/build-stamp", "read_back_verified": True}),
         patch("provision_openwrt._ensure_uplink_user", return_value={"installed": True, "files": [], "user_account": "created_or_updated", "status": {}}),
+        patch("provision_openwrt._ensure_http_split_ports", return_value={"verified": True}),
         patch("provision_openwrt._ensure_board6_card_patch", return_value="card_sha"),
         patch("provision_openwrt._ensure_capacity_ui", return_value={"ui": "ok"}),
         patch("provision_openwrt._ensure_5s_buttons", return_value={"long_action": "system-switch"}),
@@ -1718,6 +1723,7 @@ def test_provision_openwrt_early_next_boot_timezone_and_pty_passwd_fallback(
         patch("provision_openwrt.ssh_run", side_effect=_order_ssh),
         patch("provision_openwrt._ensure_build_stamp", return_value={"path": "/etc/f50pro/build-stamp", "read_back_verified": True}),
         patch("provision_openwrt._ensure_uplink_user", return_value={"installed": True, "files": [], "user_account": "created_or_updated", "status": {}}),
+        patch("provision_openwrt._ensure_http_split_ports", return_value={"verified": True}),
         patch("provision_openwrt._ensure_board6_card_patch", return_value="card_sha"),
         patch("provision_openwrt._ensure_capacity_ui", return_value={"ui": "ok"}),
         patch("provision_openwrt._ensure_5s_buttons", return_value={"long_action": "system-switch"}),
