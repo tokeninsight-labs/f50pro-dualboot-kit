@@ -3239,27 +3239,48 @@ def provision_openwrt(
         finally:
             ssh2.close()
 
-    # Restricted-user services (user-facing backend): install once the admin surface is settled.
-    # The restricted account's password defaults to the root password applied in this run (units whose label
-    # carries one password use the same value); pass user_account_password to keep them different.
+    # Final steps run under a FRESH connection: the Wi-Fi reload / root-password rotation above routinely
+    # drops the original session (hostapd restarts, associated clients re-key), so reusing `ssh` here would
+    # fail with a dead channel halfway through the installs.
     uplink_pw = user_account_password or applied_pw
-    uplink_res = _ensure_uplink_user(ssh, sftp, user_password=uplink_pw, user_name="user")
-    uplink_res["password_source"] = "explicit" if user_account_password else ("root" if applied_pw else "none")
+    final_kw: dict[str, Any] = {
+        "passwords": pw_candidates,
+        "timeout": 150,
+        "isolate_host": isolate_host,
+        "target_iface": target_iface,
+        "usb_topology": usb_topology,
+        "snapshot_path": snap_path,
+        "expected_plan": plan_obj,
+        "confirm_weak_identity": confirm_weak_identity,
+    }
+    if session_host_key is not None:
+        final_kw["pinned_host_key"] = session_host_key
+    ssh_final = wait_for_openwrt_ssh(openwrt_host, **final_kw)
+    try:
+        sftp_final = open_remote_fs(ssh_final)
 
-    # Split :80 (user page) from the admin UI port only when the caller supplies both knobs.
-    if user_page_root and admin_http_port:
-        http_res: dict[str, Any] = _ensure_http_split_ports(
-            ssh, sftp, user_page_root=user_page_root, admin_port=int(admin_http_port)
-        )
-    else:
-        http_res = {
-            "skipped": "user_page_root/admin_http_port not configured",
-            "user_page_root": user_page_root,
-            "admin_http_port": admin_http_port,
-        }
+        # Restricted-user services (user-facing backend): install once the admin surface is settled.
+        # The restricted account's password defaults to the root password applied in this run (units whose
+        # label carries one password use the same value); pass user_account_password to keep them different.
+        uplink_res = _ensure_uplink_user(ssh_final, sftp_final, user_password=uplink_pw, user_name="user")
+        uplink_res["password_source"] = "explicit" if user_account_password else ("root" if applied_pw else "none")
 
-    # Record provenance LAST: a failed/incomplete provisioning must never leave a stamp behind.
-    stamp_res = _ensure_build_stamp(ssh, sftp, profile_id=profile_id, plan_obj=plan_obj)
+        # Split :80 (user page) from the admin UI port only when the caller supplies both knobs.
+        if user_page_root and admin_http_port:
+            http_res: dict[str, Any] = _ensure_http_split_ports(
+                ssh_final, sftp_final, user_page_root=user_page_root, admin_port=int(admin_http_port)
+            )
+        else:
+            http_res = {
+                "skipped": "user_page_root/admin_http_port not configured",
+                "user_page_root": user_page_root,
+                "admin_http_port": admin_http_port,
+            }
+
+        # Record provenance LAST: a failed/incomplete provisioning must never leave a stamp behind.
+        stamp_res = _ensure_build_stamp(ssh_final, sftp_final, profile_id=profile_id, plan_obj=plan_obj)
+    finally:
+        ssh_final.close()
 
     result = {
         "status": "OPENWRT_PROVISIONED",

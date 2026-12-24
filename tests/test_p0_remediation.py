@@ -490,10 +490,15 @@ def test_p0_4_no_forced_permanent_rndis_and_safe_usb_mode_transition(
     out_sw = tmp_path / "ow_switch"
     ssh_pre, spy_pre = _make_fake_ssh(usb_mode="ncm", board_id="6", host_hash="unit_a_hash", disconnect_on_setnet=True)
     ssh_post, spy_post = _make_fake_ssh(usb_mode="rndis", board_id="6", host_hash="unit_a_hash")
-    ssh_seq = iter([ssh_pre, ssh_post])
+    # provision reconnects once more for the final steps (Wi-Fi reload / password rotation drops the session)
+    ssh_final, spy_final = _make_fake_ssh(usb_mode="rndis", board_id="6", host_hash="unit_a_hash")
+    ssh_seq = iter([ssh_pre, ssh_post, ssh_final])
 
     def _dispatch_run(client, cmd, *, check=True, timeout=60.0):
-        return spy_pre(client, cmd, check=check, timeout=timeout) if client is ssh_pre else spy_post(client, cmd, check=check, timeout=timeout)
+        for _c, _spy in ((ssh_pre, spy_pre), (ssh_post, spy_post), (ssh_final, spy_final)):
+            if client is _c:
+                return _spy(client, cmd, check=check, timeout=timeout)
+        raise AssertionError(f"unexpected ssh client in dispatch: {client!r}")
 
     with (
         patch("provision_openwrt._ensure_build_stamp", return_value={"path": "/etc/f50pro/build-stamp", "read_back_verified": True}),
