@@ -32,6 +32,8 @@ STATE_FILE="$STATE_DIR/f50pro-uplink.state"
 WAN_SAVED="$STATE_DIR/f50pro-uplink.wan"
 ENABLED_FILE="$CFG_DIR/enabled"
 CONFIG_FILE="$CFG_DIR/config.env"
+EXITS_FILE="$CFG_DIR/exits.json"
+SELECTED_FILE="$CFG_DIR/selected_exit"
 
 log() { "$LOGGER" -t f50pro-uplink "$*" 2>/dev/null || true; }
 
@@ -49,6 +51,34 @@ cfg() {
 }
 
 enabled() { [ -r "$ENABLED_FILE" ] && [ "$(cat "$ENABLED_FILE" 2>/dev/null)" = "1" ]; }
+
+# ---------- 出口节点（SOCKS5 proxy 池）----------
+# 数据源：/etc/f50pro/uplink/exits.json（由签名配置下发写入；见 portal-api.md）
+#   {"exits":[{"id":"hk-01","label":"出口-香港-01","region":"HK","host":"...","port":1080,...}],
+#    "selected":"hk-01"}
+# selected 的用户选择单独存，避免配置更新覆盖用户选择（与 enabled 同思路）。
+exits_ids() { jsonfilter -i "$EXITS_FILE" -e '@.exits[*].id' 2>/dev/null; }
+exits_present() {
+    [ -r "$EXITS_FILE" ] || return 1
+    _ids="$(exits_ids)"
+    [ -n "$_ids" ]
+}
+exit_field() {   # exit_field <id> <field>
+    jsonfilter -i "$EXITS_FILE" -e "@.exits[@.id='$1'].$2" 2>/dev/null | head -1
+}
+selected_id() {
+    if [ -r "$SELECTED_FILE" ]; then head -1 "$SELECTED_FILE"; return 0; fi
+    jsonfilter -i "$EXITS_FILE" -e '@.selected' 2>/dev/null | head -1
+}
+emit_exit_obj() {   # 当前出口的公开字段（绝不含 host/port/凭据）
+    _sid="$(selected_id)"
+    [ -n "$_sid" ] || { printf 'null'; return 0; }
+    _lbl="$(exit_field "$_sid" label)"
+    _reg="$(exit_field "$_sid" region)"
+    [ -n "$_lbl" ] || { printf 'null'; return 0; }
+    printf '{"id":"%s","label":"%s","region":"%s"}' \
+        "$(json_esc "$_sid")" "$(json_esc "$_lbl")" "$(json_esc "$_reg")"
+}
 
 # ---------- 状态 ----------
 state_write() {   # state [error]
@@ -180,8 +210,9 @@ emit_status() {
     _err="$(state_get ERROR)"
     _mode="$(cfg UPLINK_CONNECTOR l2tp)"
     _if="$(tunnel_iface 2>/dev/null || true)"
-    printf '{"ok":1,"enabled":%s,"state":"%s","mode":"%s","since":%s,"iface":"%s","error":"%s"}\n' \
-        "$_en" "$_st" "$(json_esc "$_mode")" "$_since" "$(json_esc "${_if:-}")" "$(json_esc "$_err")"
+    printf '{"ok":1,"enabled":%s,"state":"%s","mode":"%s","since":%s,"iface":"%s","error":"%s","exit":%s}\n' \
+        "$_en" "$_st" "$(json_esc "$_mode")" "$_since" "$(json_esc "${_if:-}")" "$(json_esc "$_err")" \
+        "$(emit_exit_obj)"
 }
 
 # ---------- 命令 ----------
@@ -203,6 +234,37 @@ case "${1:-}" in
     reload)
         tick
         printf '{"ok":1,"reloaded":true}\n' ;;
+    exits)
+        _sup=false; _first=1
+        exits_present && _sup=true
+        printf '{"ok":1,"supported":%s,"current":%s,"exits":[' "$_sup" "$(emit_exit_obj)"
+        if [ "$_sup" = "true" ]; then
+            for _id in $(exits_ids); do
+                [ "$_first" = "1" ] || printf ','
+                _first=0
+                printf '{"id":"%s","label":"%s","region":"%s","available":true}' \
+                    "$(json_esc "$_id")" \
+                    "$(json_esc "$(exit_field "$_id" label)")" \
+                    "$(json_esc "$(exit_field "$_id" region)")"
+            done
+        fi
+        printf ']}\n' ;;
+    set_exit)
+        # 入参：{"id":"<exit id>"}
+        _req="$(cat 2>/dev/null || true)"
+        _want="$(printf '%s' "$_req" | jsonfilter -e '@.id' 2>/dev/null | head -1)"
+        case "$_want" in
+            "") printf '{"ok":0,"error":"invalid_id"}\n'; exit 0 ;;
+        esac
+        exits_present || { printf '{"ok":0,"error":"no_exits"}\n'; exit 0; }
+        _found=0
+        for _id in $(exits_ids); do [ "$_id" = "$_want" ] && _found=1; done
+        [ "$_found" = "1" ] || { printf '{"ok":0,"error":"unknown_exit"}\n'; exit 0; }
+        mkdir -p "$CFG_DIR" 2>/dev/null || true
+        printf '%s\n' "$_want" > "$SELECTED_FILE" 2>/dev/null
+        # 已开启时立刻按新出口重建链路（数据面就绪后这里会真正切换）
+        enabled && tick
+        printf '{"ok":1,"accepted":true,"current":%s}\n' "$(emit_exit_obj)" ;;
     diag)
         printf '{"ok":1,"enabled":%s,"state":"%s","error":"%s","tunnel_iface":"%s","connector":"%s","config_present":%s}\n' \
             "$(enabled && echo 1 || echo 0)" \

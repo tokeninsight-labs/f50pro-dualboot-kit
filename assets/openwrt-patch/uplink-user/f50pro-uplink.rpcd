@@ -2,7 +2,9 @@
 # f50pro-uplink.rpcd — 海外网络链路服务（rpcd exec 插件）
 #
 # 接口契约（方法/入参/返回）见同目录 README.md「接口」一节。
-#   status  → {ok, enabled, state, mode, since, iface, error}
+#   status  → {ok, enabled, state, mode, since, iface, error, exit}
+#   exits   → {ok, supported, current, exits:[{id,label,region,available}]}
+#   set_exit→ {ok, accepted, current}  入参 {"id":"<exit id>"}
 #   enable  → {ok, accepted:true, enabled:true}
 #   disable → {ok, accepted:true, enabled:false}
 #   reload  → {ok, reloaded:true}          （管理面，不授予用户）
@@ -14,14 +16,15 @@ BIN=/usr/libexec/f50pro-uplink.sh
 action="${1:-}"
 case "$action" in
     list)
-        echo '{"status":{},"enable":{},"disable":{},"reload":{},"diag":{}}'
+        echo '{"status":{},"enable":{},"disable":{},"exits":{},"set_exit":{"id":"String"},"reload":{},"diag":{}}'
         ;;
     call)
         method="${2:-}"
-        cat >/dev/null 2>&1 || true
         [ -x "$BIN" ] || { echo '{"ok":0,"error":"backend_missing"}'; exit 0; }
         case "$method" in
-            status|enable|disable|reload|diag) exec "$BIN" "$method" ;;
+            # 需要入参的方法自己从 stdin 读（rpcd 会把 args 对象写进 stdin）
+            set_exit) exec "$BIN" "$method" ;;
+            status|enable|disable|exits|reload|diag) cat >/dev/null 2>&1 || true; exec "$BIN" "$method" ;;
             *) echo '{"ok":0,"error":"unknown_method"}' ;;
         esac
         ;;

@@ -49,14 +49,14 @@ def test_acl_grants_only_whitelisted_methods() -> None:
     assert grp["read"]["ubus"] == {
         "f50pro-repeater": ["status", "scan"],
         "f50pro-sim": ["status"],
-        "f50pro-uplink": ["status"],
+        "f50pro-uplink": ["status", "exits"],
         # rpcd 的 uci 是 ubus 对象：除了下面 "uci" 文件授权，还必须给这些方法（否则 uci.get 一律 Access denied）
         "uci": ["get", "state", "changes", "configs"],
     }
     assert grp["write"]["ubus"] == {
         "f50pro-repeater": ["connect", "disconnect"],
         "f50pro-sim": ["set_slot"],
-        "f50pro-uplink": ["enable", "disable"],
+        "f50pro-uplink": ["enable", "disable", "set_exit"],
         "uci": ["set", "delete", "commit", "apply", "add", "rename", "order"],
     }
     assert grp["read"]["uci"] == ["wireless", "network"]
@@ -81,7 +81,7 @@ def test_uplink_admin_methods_not_granted() -> None:
     acl = json.loads(ACL.read_text(encoding="utf-8"))
     granted = set(acl["f50pro-user"]["read"]["ubus"].get("f50pro-uplink", []))
     granted |= set(acl["f50pro-user"]["write"]["ubus"].get("f50pro-uplink", []))
-    assert granted == {"status", "enable", "disable"}
+    assert granted == {"status", "exits", "enable", "disable", "set_exit"}
     for admin_only in ("reload", "diag"):
         assert admin_only not in granted
 
@@ -97,7 +97,7 @@ def test_rpcd_list_is_valid_json(path: Path) -> None:
 
 def test_uplink_rpcd_exposes_contract_methods() -> None:
     r = subprocess.run(["sh", str(UPLINK_RPCD), "list"], capture_output=True, text=True)
-    assert set(json.loads(r.stdout)) == {"status", "enable", "disable", "reload", "diag"}
+    assert set(json.loads(r.stdout)) == {"status", "enable", "disable", "exits", "set_exit", "reload", "diag"}
 
 
 def test_sim_rpcd_exposes_contract_methods() -> None:
@@ -116,6 +116,32 @@ def sandbox(tmp_path: Path) -> dict[str, Path]:
         d.mkdir(parents=True, exist_ok=True)
 
     (bindir / "logger").write_text("#!/bin/sh\nexit 0\n")
+    # jsonfilter 桩：只实现本脚本用到的四种表达式（macOS 上没有 jsonfilter）
+    (bindir / "jsonfilter").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json,re,sys\n"
+        "args=sys.argv[1:]\n"
+        "path=args[args.index('-e')+1] if '-e' in args else ''\n"
+        "src=args[args.index('-i')+1] if '-i' in args else None\n"
+        "doc=json.load(open(src,encoding='utf-8')) if src else json.load(sys.stdin)\n"
+        "def emit(v):\n"
+        "    if v is None: return\n"
+        "    print('true' if v is True else ('false' if v is False else v))\n"
+        "if path == '@.selected':\n"
+        "    emit(doc.get('selected')); sys.exit(0)\n"
+        "if path == '@.id':\n"
+        "    emit(doc.get('id')); sys.exit(0)\n"
+        "if path.endswith('exits[*].id'):\n"
+        "    for e in (doc.get('exits') or []): emit(e.get('id'))\n"
+        "    sys.exit(0)\n"
+        "m=re.match(r\"@\\.exits\\[@\\.id='([^']*)'\\]\\.(\\w+)\\Z\", path)\n"
+        "if m:\n"
+        "    want,field=m.group(1),m.group(2)\n"
+        "    for e in (doc.get('exits') or []):\n"
+        "        if str(e.get('id'))==want: emit(e.get(field))\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
     # ip：支持 -4 route show default / -4 addr show <if> / -o link show / route replace
     (bindir / "ip").write_text(
         "#!/bin/sh\n"
@@ -237,3 +263,75 @@ def test_installer_is_dry_run_safe() -> None:
     assert "/etc/f50pro" not in "".join(
         p for p in r.stdout.splitlines() if not p.strip().startswith("[dry]") and not p.strip().startswith("==>")
     )
+
+
+# ---------------------------------------------------------------- 5) 出口节点（SOCKS5）
+EXITS_DOC = {
+    "exits": [
+        {"id": "hk-01", "label": "出口-香港-01", "region": "HK", "host": "10.0.0.1", "port": 1080,
+         "user": "u1", "pass": "p1"},
+        {"id": "jp-02", "label": "出口-日本-02", "region": "JP", "host": "10.0.0.2", "port": 1080,
+         "user": "u2", "pass": "p2"},
+    ],
+    "selected": "hk-01",
+}
+
+
+def _write_exits(sandbox: dict[str, Path], doc: dict | None = EXITS_DOC) -> None:
+    if doc is None:
+        (sandbox["cfg"] / "exits.json").unlink(missing_ok=True)
+        return
+    (sandbox["cfg"] / "exits.json").write_text(json.dumps(doc), encoding="utf-8")
+
+
+def _run_stdin(sandbox: dict[str, Path], args: list[str], payload: str) -> dict:
+    env = dict(os.environ)
+    env["PATH"] = f"{sandbox['bin']}:{env['PATH']}"
+    env["F50PRO_UPLINK_STATE_DIR"] = str(sandbox["state"])
+    env["F50PRO_UPLINK_CFG_DIR"] = str(sandbox["cfg"])
+    env["F50PRO_UPLINK_CONNECTOR"] = str(sandbox["tmp"] / "no-connector")
+    r = subprocess.run(["sh", str(UPLINK_SH), *args], input=payload,
+                       capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)
+
+
+def test_exits_lists_public_fields_only(sandbox: dict[str, Path]) -> None:
+    _write_exits(sandbox)
+    out = _run_uplink(sandbox, ["exits"])
+    assert out["ok"] == 1 and out["supported"] is True
+    assert [e["id"] for e in out["exits"]] == ["hk-01", "jp-02"]
+    assert out["current"] == {"id": "hk-01", "label": "出口-香港-01", "region": "HK"}
+    blob = json.dumps(out)
+    for secret in ("10.0.0.1", "10.0.0.2", '"u1"', '"p1"', '"port":'):
+        assert secret not in blob, f"出口列表不得泄露 {secret}"
+
+
+def test_exits_unsupported_without_config(sandbox: dict[str, Path]) -> None:
+    _write_exits(sandbox, None)
+    out = _run_uplink(sandbox, ["exits"])
+    assert out["supported"] is False and out["exits"] == [] and out["current"] is None
+
+
+def test_set_exit_persists_selection(sandbox: dict[str, Path]) -> None:
+    _write_exits(sandbox)
+    out = _run_stdin(sandbox, ["set_exit"], '{"id":"jp-02"}')
+    assert out["ok"] == 1 and out["accepted"] is True
+    assert out["current"]["id"] == "jp-02"
+    assert (sandbox["cfg"] / "selected_exit").read_text().strip() == "jp-02"
+    # 用户选择覆盖配置里的 selected
+    assert _run_uplink(sandbox, ["status"])["exit"]["id"] == "jp-02"
+
+
+def test_set_exit_rejects_unknown_and_missing(sandbox: dict[str, Path]) -> None:
+    _write_exits(sandbox)
+    assert _run_stdin(sandbox, ["set_exit"], '{"id":"nope"}')["error"] == "unknown_exit"
+    assert _run_stdin(sandbox, ["set_exit"], '{}')["error"] == "invalid_id"
+    _write_exits(sandbox, None)
+    assert _run_stdin(sandbox, ["set_exit"], '{"id":"hk-01"}')["error"] == "no_exits"
+
+
+def test_status_reports_current_exit(sandbox: dict[str, Path]) -> None:
+    _write_exits(sandbox)
+    st = _run_uplink(sandbox, ["status"])
+    assert st["exit"] == {"id": "hk-01", "label": "出口-香港-01", "region": "HK"}

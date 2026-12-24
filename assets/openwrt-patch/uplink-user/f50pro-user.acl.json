@@ -5,7 +5,7 @@
 			"ubus": {
 				"f50pro-repeater": ["status", "scan"],
 				"f50pro-sim": ["status"],
-				"f50pro-uplink": ["status"],
+				"f50pro-uplink": ["status", "exits"],
 				"uci": ["get", "state", "changes", "configs"]
 			},
 			"uci": ["wireless", "network"]
@@ -14,7 +14,7 @@
 			"ubus": {
 				"f50pro-repeater": ["connect", "disconnect"],
 				"f50pro-sim": ["set_slot"],
-				"f50pro-uplink": ["enable", "disable"],
+				"f50pro-uplink": ["enable", "disable", "set_exit"],
 				"uci": ["set", "delete", "commit", "apply", "add", "rename", "order"]
 			},
 			"uci": ["wireless"]
