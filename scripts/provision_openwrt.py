@@ -1030,13 +1030,18 @@ def _ensure_http_split_ports(ssh, sftp, *, user_page_root: str, admin_port: int)
         raise ValueError(f"admin_port must be 1..65535 and differ from the user page port (80), got {admin_port!r}")
     port = int(admin_port)
 
-    # 0) Discover how this unit exposes the admin UI today (cgi / lua / neither).
+    # 0) Discover how this unit exposes the admin UI **today**, looking at BOTH instances:
+    #    on a re-run the main instance no longer carries the entry point (we moved it last time),
+    #    so probing main alone would move "nothing" and silently leave the admin UI with no CGI at all.
     _, probe_raw, _ = ssh_run(
         ssh,
-        "printf 'LUA=%s\\nCGI=%s\\nIDX=%s\\n' "
+        "printf 'M_LUA=%s\\nM_CGI=%s\\nM_IDX=%s\\nA_LUA=%s\\nA_CGI=%s\\nA_IDX=%s\\n' "
         "\"$(uci -q get uhttpd.main.lua_prefix | head -n 1)\" "
         "\"$(uci -q get uhttpd.main.cgi_prefix)\" "
-        "\"$(uci -q get uhttpd.main.index_page)\"",
+        "\"$(uci -q get uhttpd.main.index_page)\" "
+        "\"$(uci -q get uhttpd.admin.lua_prefix | head -n 1)\" "
+        "\"$(uci -q get uhttpd.admin.cgi_prefix)\" "
+        "\"$(uci -q get uhttpd.admin.index_page)\"",
         check=False,
         timeout=20,
     )
@@ -1045,16 +1050,21 @@ def _ensure_http_split_ports(ssh, sftp, *, user_page_root: str, admin_port: int)
         if "=" in line:
             key, value = line.split("=", 1)
             discovered[key.strip()] = value.strip()
-    lua_prefix = discovered.get("LUA", "")
-    cgi_prefix = discovered.get("CGI", "")
+    lua_prefix = discovered.get("M_LUA", "") or discovered.get("A_LUA", "")
+    cgi_prefix = discovered.get("M_CGI", "") or discovered.get("A_CGI", "")
+    if not lua_prefix and not cgi_prefix:
+        raise RuntimeError(
+            "cannot locate the admin UI entry point (neither cgi_prefix nor lua_prefix on uhttpd.main/admin): "
+            "refusing to split ports — it would leave the admin UI unreachable"
+        )
     admin_index = "cgi-bin/luci"
     if lua_prefix:
         # lua_prefix looks like '/cgi-bin/luci=/usr/lib/lua/luci/sgi/uhttpd.lua'
         path_part = lua_prefix.split("=", 1)[0].lstrip("/")
         if path_part:
             admin_index = path_part
-    elif discovered.get("IDX"):
-        admin_index = discovered["IDX"].lstrip("/")
+    elif discovered.get("M_IDX", "").startswith("cgi-") or discovered.get("A_IDX", "").startswith("cgi-"):
+        admin_index = (discovered.get("M_IDX") or discovered.get("A_IDX")).lstrip("/")
 
     # 1) User-page root + placeholder (never overwrite a deployed page).
     ssh_run(ssh, f"mkdir -p {_shq(user_page_root)} && chmod 755 {_shq(user_page_root)}", timeout=15)
@@ -1119,11 +1129,15 @@ def _ensure_http_split_ports(ssh, sftp, *, user_page_root: str, admin_port: int)
         f"\"$(code http://$LAN:{port}/cgi-bin/luci)\""
     )
     checks_cmd = (
-        f"printf 'HOME=%s\\nCGI=%s\\nLUA=%s\\nADMIN_PORT=%s\\nLISTEN_ADMIN=%s\\nLISTEN_80=%s\\n' "
+        f"printf 'HOME=%s\\nCGI=%s\\nLUA=%s\\nADMIN_PORT=%s\\nADMIN_CGI=%s\\nADMIN_LUA=%s\\n"
+        f"ADMIN_ENTRY=%s\\nLISTEN_ADMIN=%s\\nLISTEN_80=%s\\n' "
         f"\"$(uci -q get uhttpd.main.home)\" "
         f"\"$(uci -q get uhttpd.main.cgi_prefix)\" "
         f"\"$(uci -q get uhttpd.main.lua_prefix)\" "
         f"\"$(uci -q get uhttpd.admin.listen_http)\" "
+        f"\"$(uci -q get uhttpd.admin.cgi_prefix)\" "
+        f"\"$(uci -q get uhttpd.admin.lua_prefix | head -n 1)\" "
+        f"\"$(uci -q get uhttpd.admin.index_page)\" "
         f"\"$( (ss -lnt 2>/dev/null || netstat -lnt) | grep -c ':{port} ')\" "
         f"\"$( (ss -lnt 2>/dev/null || netstat -lnt) | grep -c ':80 ')\" ; "
         + probe_urls
@@ -1152,6 +1166,10 @@ def _ensure_http_split_ports(ssh, sftp, *, user_page_root: str, admin_port: int)
     if kv.get("CODE_ADMIN") not in ("404", "403"):
         problems.append(
             f":80/cgi-bin/luci returned HTTP {kv.get('CODE_ADMIN')!r} (expected 404: admin UI must not be reachable there)"
+        )
+    if not kv.get("ADMIN_CGI") and not kv.get("ADMIN_LUA"):
+        problems.append(
+            f"uhttpd.admin has no cgi_prefix/lua_prefix (entry={kv.get('ADMIN_ENTRY')!r}) — admin UI would be unreachable"
         )
     if kv.get("CODE_ADMIN_AT") not in ("200", "302", "401", "403"):
         problems.append(f":{port}/cgi-bin/luci returned HTTP {kv.get('CODE_ADMIN_AT')!r} (admin UI unreachable)")

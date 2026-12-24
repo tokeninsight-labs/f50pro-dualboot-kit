@@ -31,18 +31,30 @@ PORT = 9080
 
 
 def _wire(monkeypatch: pytest.MonkeyPatch, *, home=ROOT, cgi="", lua="", admin_sections="",
-          has_index=False, body="", stock_lua="", stock_cgi="", stock_idx="",
+          has_index=False, body="",
+          stock_lua="/cgi-bin/luci=/usr/lib/lua/luci/sgi/uhttpd.lua", stock_cgi="/cgi-bin",
+          stock_idx="cgi-bin/luci", admin_lua=None, admin_cgi=None, admin_idx=None,
           code_root="200", code_luci80="404", code_admin="403"):
     cmds: list[str] = []
     files: dict[str, bytes] = {}
+    # 校验探针里 admin 实例的状态：默认假设"已正确搬过去"
+    if admin_lua is None:
+        admin_lua = stock_lua
+    if admin_cgi is None:
+        admin_cgi = stock_cgi
+    if admin_idx is None:
+        admin_idx = "cgi-bin/luci"
 
     def _ssh_run(_c, cmd, **_kw):
         cmds.append(cmd)
-        if cmd.startswith("printf 'LUA="):
-            return 0, f"LUA={stock_lua}\nCGI={stock_cgi}\nIDX={stock_idx}\n", ""
+        if cmd.startswith("printf 'M_LUA="):
+            return 0, (f"M_LUA={stock_lua}\nM_CGI={stock_cgi}\nM_IDX={stock_idx}\n"
+                       f"A_LUA={admin_lua}\nA_CGI={admin_cgi}\nA_IDX={admin_idx}\n"), ""
         if cmd.startswith("printf 'HOME="):
             base = (f"HOME={home}\nCGI={cgi}\nLUA={lua}\nADMIN_PORT=0.0.0.0:{PORT}\n"
                     f"LISTEN_ADMIN=1\nLISTEN_80=1\n")
+            if "ADMIN_CGI=" in cmd:
+                base += (f"ADMIN_CGI={admin_cgi}\nADMIN_LUA={admin_lua}\nADMIN_ENTRY={admin_idx or 'cgi-bin/luci'}\n")
             if "CODE_ROOT=" in cmd:
                 base += f"CODE_ROOT={code_root}\nCODE_ADMIN={code_luci80}\nCODE_ADMIN_AT={code_admin}\n"
             return 0, base, ""
@@ -175,13 +187,32 @@ def test_moves_lua_prefix_to_admin_and_removes_it_from_user_page(monkeypatch: py
     assert res["admin"]["entry"] == "lua_prefix"
 
 
-def test_admin_section_created_when_stock_had_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    cmds, _files = _wire(monkeypatch)  # 无 lua、无 cgi（纯净的 :80）
+def test_refuses_when_no_admin_entry_anywhere(monkeypatch: pytest.MonkeyPatch) -> None:
+    """两个实例都找不到 LuCI 入口时拒绝动手——否则会把管理面彻底弄没（真机踩过）。"""
+    cmds, _files = _wire(monkeypatch, stock_lua="", stock_cgi="")
+    with pytest.raises(RuntimeError, match="cannot locate the admin UI entry point"):
+        po._ensure_http_split_ports(object(), object(), user_page_root=ROOT, admin_port=PORT)
+    assert not any("uci commit uhttpd" in c for c in cmds)
+
+
+def test_rerun_picks_entry_from_admin_section(monkeypatch: pytest.MonkeyPatch) -> None:
+    """第二次运行时 main 已被剥空、入口在 admin 上：必须从 admin 取，不能搬空。"""
+    cmds, _files = _wire(
+        monkeypatch,
+        stock_lua="", stock_cgi="",            # main 已无入口（上一次已搬走）
+        admin_lua="/cgi-bin/luci=/usr/lib/lua/luci/sgi/uhttpd.lua", admin_cgi="/cgi-bin",
+    )
     res = po._ensure_http_split_ports(object(), object(), user_page_root=ROOT, admin_port=PORT)
     apply_cmd = next(c for c in cmds if "uci commit uhttpd" in c)
-    assert "uci -q delete uhttpd.admin || true" in apply_cmd
-    assert "uci set uhttpd.admin=uhttpd" in apply_cmd
-    assert res["admin"]["entry"] == "none"
+    assert "uci add_list uhttpd.admin.lua_prefix='/cgi-bin/luci=/usr/lib/lua/luci/sgi/uhttpd.lua'" in apply_cmd
+    assert res["verified"] is True
+
+
+def test_fails_when_admin_instance_lost_its_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """校验必须发现 admin 实例没有 cgi/lua（真机上曾出现只有 -I index.html 的坏状态）。"""
+    _wire(monkeypatch, admin_lua="", admin_cgi="")
+    with pytest.raises(RuntimeError, match="admin UI would be unreachable"):
+        po._ensure_http_split_ports(object(), object(), user_page_root=ROOT, admin_port=PORT)
 
 
 def test_verify_fails_when_lua_prefix_still_on_user_port() -> None:
