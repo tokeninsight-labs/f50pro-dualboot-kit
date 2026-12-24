@@ -1285,7 +1285,9 @@ def _local_kit_build_info() -> dict[str, str]:
     def _git(*args: str) -> str:
         try:
             res = subprocess.run(
-                ["git", "-C", str(REPO_ROOT), *args],
+                # provision 常以 root 运行；不加 safe.directory 时 git 会拒绝读别人的仓库
+                # （"detected dubious ownership"），stamp 就会写成 KIT_COMMIT=unknown。
+                ["git", "-c", f"safe.directory={REPO_ROOT}", "-C", str(REPO_ROOT), *args],
                 capture_output=True,
                 text=True,
                 timeout=10,

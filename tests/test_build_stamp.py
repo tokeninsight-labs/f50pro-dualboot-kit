@@ -174,3 +174,23 @@ def test_ensure_build_stamp_records_plan_sha(monkeypatch: pytest.MonkeyPatch) ->
     _stamp_env(monkeypatch, lambda w: w[0].decode("utf-8") if w else "")
     res = po._ensure_build_stamp(object(), object(), profile_id="3-dual-full", plan_obj={"plan_version": 3})
     assert len(res["fields"]["PLAN_SHA256"]) == 64
+
+
+def test_local_build_info_uses_safe_directory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """provision 以 root 运行时，git 需要 safe.directory 才肯读仓库（否则 stamp 写成 unknown）。"""
+    import subprocess as sp
+
+    seen: list[list[str]] = []
+
+    class _R:
+        returncode = 0
+        stdout = "abc123\n"
+
+    def _run(argv, **kw):
+        seen.append(list(argv))
+        return _R()
+
+    monkeypatch.setattr(sp, "run", _run)
+    info = po._local_kit_build_info()
+    assert info["commit"] == "abc123"
+    assert any(a.startswith("safe.directory=") for a in seen[0])
