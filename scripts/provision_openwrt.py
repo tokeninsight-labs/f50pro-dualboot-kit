@@ -1035,13 +1035,14 @@ def _ensure_http_split_ports(ssh, sftp, *, user_page_root: str, admin_port: int)
     #    so probing main alone would move "nothing" and silently leave the admin UI with no CGI at all.
     _, probe_raw, _ = ssh_run(
         ssh,
-        "printf 'M_LUA=%s\\nM_CGI=%s\\nM_IDX=%s\\nA_LUA=%s\\nA_CGI=%s\\nA_IDX=%s\\n' "
+        "printf 'M_LUA=%s\\nM_CGI=%s\\nM_IDX=%s\\nA_LUA=%s\\nA_CGI=%s\\nA_IDX=%s\\nM_V6=%s\\n' "
         "\"$(uci -q get uhttpd.main.lua_prefix | head -n 1)\" "
         "\"$(uci -q get uhttpd.main.cgi_prefix)\" "
         "\"$(uci -q get uhttpd.main.index_page)\" "
         "\"$(uci -q get uhttpd.admin.lua_prefix | head -n 1)\" "
         "\"$(uci -q get uhttpd.admin.cgi_prefix)\" "
-        "\"$(uci -q get uhttpd.admin.index_page)\"",
+        "\"$(uci -q get uhttpd.admin.index_page)\" "
+        "\"$(uci show uhttpd.main.listen_http 2>/dev/null | grep -c '\\[::\\]')\"",
         check=False,
         timeout=20,
     )
@@ -1104,7 +1105,10 @@ def _ensure_http_split_ports(ssh, sftp, *, user_page_root: str, admin_port: int)
             # :80 — user page only: every admin entry point removed (tolerate keys that do not exist)
             "uci set uhttpd.main=uhttpd",
             f"uci set uhttpd.main.home={_shq(user_page_root)}",
-            "uci set uhttpd.main.listen_http='0.0.0.0:80'",
+            # 保留 stock 的双栈形态：只写 IPv4 会把 [::]:80 丢掉（真机踩过）
+            "uci -q delete uhttpd.main.listen_http || true",
+            "uci add_list uhttpd.main.listen_http='0.0.0.0:80'",
+            *(["uci add_list uhttpd.main.listen_http='[::]:80'"] if discovered.get("M_V6", "0") not in ("", "0") else []),
             "uci set uhttpd.main.index_page='index.html'",
             "uci set uhttpd.main.ubus_prefix='/ubus'",
             "uci -q delete uhttpd.main.cgi_prefix || true",

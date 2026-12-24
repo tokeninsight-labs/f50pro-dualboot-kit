@@ -229,3 +229,28 @@ def test_verify_passes_when_admin_uses_lua_prefix() -> None:
         "main_home": "/www-portal", "main_cgi": "", "main_lua": "",
         "admin_sections": "admin", "main_up": "1"}))
     assert checks["openwrt_http_split"]["status"] == "PASS"
+
+
+def test_preserves_ipv6_listener(monkeypatch: pytest.MonkeyPatch) -> None:
+    """stock 是双栈（0.0.0.0:80 + [::]:80），拆分后不能把 IPv6 弄丢。"""
+    cmds: list[str] = []
+
+    def _ssh_run(_c, cmd, **_kw):
+        cmds.append(cmd)
+        if cmd.startswith("printf 'M_LUA="):
+            return 0, (f"M_LUA=/cgi-bin/luci=/usr/lib/lua/luci/sgi/uhttpd.lua\nM_CGI=/cgi-bin\nM_IDX=cgi-bin/luci\n"
+                       f"A_LUA=\nA_CGI=\nA_IDX=\nM_V6=1\n"), ""
+        if cmd.startswith("printf 'HOME="):
+            return 0, ("HOME=/srv/user-page\nCGI=\nLUA=\nADMIN_PORT=0.0.0.0:9080\n"
+                       "ADMIN_CGI=/cgi-bin\nADMIN_LUA=\nADMIN_ENTRY=cgi-bin/luci\n"
+                       "LISTEN_ADMIN=1\nLISTEN_80=1\nCODE_ROOT=200\nCODE_ADMIN=404\nCODE_ADMIN_AT=403\n"), ""
+        if "echo HAS_INDEX" in cmd:
+            return 0, "HAS_INDEX", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(po, "ssh_run", _ssh_run)
+    monkeypatch.setattr(po, "sftp_put_bytes", lambda *a, **k: None)
+    po._ensure_http_split_ports(object(), object(), user_page_root=ROOT, admin_port=PORT)
+    apply_cmd = next(c for c in cmds if "uci commit uhttpd" in c)
+    assert "uci add_list uhttpd.main.listen_http=\'0.0.0.0:80\'" in apply_cmd
+    assert "uci add_list uhttpd.main.listen_http=\'[::]:80\'" in apply_cmd
