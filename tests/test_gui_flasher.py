@@ -997,6 +997,7 @@ def test_round4_guards_win64_route_hijack_driver_bat_auth_tarball_audit_and_wifi
             return_value={"switch_required": False, "install_usb_net_mode": "rndis", "final_usb_net_mode": "rndis"},
         ),
         patch.object(po, "open_remote_fs", return_value=object()),
+        patch("provision_openwrt._ensure_build_stamp", return_value={"path": "/etc/f50pro/build-stamp", "read_back_verified": True}),
         patch.object(po, "_ensure_rootfs_grown", return_value={"status": "ok"}),
         patch.object(po, "_ensure_board6_card_patch", return_value="a" * 64),
         patch.object(po, "_ensure_capacity_ui", return_value={"status": "ok"}),

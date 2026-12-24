@@ -1505,6 +1505,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch("provision_openwrt.wait_for_openwrt_ssh", side_effect=lambda _h, *, passwords=(), **k: seen_order.append(tuple(passwords)) or MagicMock()),
         patch("provision_openwrt._probe_remote_identity_and_usb_mode", return_value={"board_id": "6", "usb_mode": "ncm", "host_hash": "abc", "linux_slot": "b"}),
         patch("provision_openwrt.open_remote_fs", return_value=MagicMock()),
+        patch("provision_openwrt._ensure_build_stamp", return_value={"path": "/etc/f50pro/build-stamp", "read_back_verified": True}),
         patch("provision_openwrt._ensure_rootfs_grown", return_value={"status": "ok"}),
         patch("provision_openwrt._ensure_board6_card_patch", return_value="sha"),
         patch("provision_openwrt._ensure_capacity_ui", return_value={"status": "ok"}),

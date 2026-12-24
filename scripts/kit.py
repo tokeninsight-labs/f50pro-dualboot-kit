@@ -328,7 +328,7 @@ def run_online_probe(args: argparse.Namespace) -> dict[str, Any]:
         credentials_file=cred_p,
         host=args.openwrt_host,
     )
-    read_ops = ["host_route_audit", "openwrt_ssh_readonly", "openwrt_luci_http_get"]
+    read_ops = ["host_route_audit", "openwrt_ssh_readonly", "openwrt_luci_http_get", "openwrt_build_stamp"]
     if args.profile is None or PROFILES[args.profile]["android_root"]:
         read_ops.append("android_adb_readonly")
     backup_check = None
