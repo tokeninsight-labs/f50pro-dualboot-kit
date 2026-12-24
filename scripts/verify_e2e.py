@@ -51,6 +51,32 @@ def _redact_secret(text: str, secret: str | None) -> str:
     return text
 
 
+BUILD_STAMP_KEYS = (
+    "STAMP_VERSION",
+    "KIT_COMMIT",
+    "KIT_REF",
+    "KIT_DESCRIBE",
+    "PROFILE",
+    "PLAN_SHA256",
+    "PROVISIONED_AT",
+)
+
+
+def _parse_build_stamp(raw: str | None) -> dict[str, str]:
+    """Parse `/etc/f50pro/build-stamp`; return {} unless it carries the stamp's own keys."""
+    fields: dict[str, str] = {}
+    for line in (raw or "").splitlines():
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key in BUILD_STAMP_KEYS:
+            fields[key] = value.strip()
+    if not (fields.get("STAMP_VERSION") or fields.get("KIT_COMMIT")):
+        return {}
+    return fields
+
+
 def _parse_openwrt_boot_evidence(out: str) -> dict[str, Any]:
     """Parse real boot evidence (cmdline / bootargs) without ever using wifi_device as a slot name."""
     fields: dict[str, str] = {}
@@ -209,6 +235,11 @@ def _probe_openwrt(
         parsed = _parse_openwrt_boot_evidence(out)
         report["reachable"] = True
         report.update(parsed)
+        _, stamp_out, _ = ssh_run(ssh, "cat /etc/f50pro/build-stamp 2>/dev/null || true", check=False)
+        # Only accept the stamp's own keys: a stale/reused channel must never be mistaken for a stamp.
+        stamp_fields = _parse_build_stamp(stamp_out)
+        if stamp_fields:
+            report["build_stamp"] = stamp_fields
         if check_openclash:
             oc_rc, oc_out, _ = ssh_run(
                 ssh,
@@ -393,11 +424,13 @@ def evaluate_e2e_checks(
         checks["openwrt_ssh"] = _rec("NOT_APPLICABLE", "Profile does not include OpenWrt")
         checks["openwrt_slot_b"] = _rec("NOT_APPLICABLE", "Profile does not include OpenWrt")
         checks["openwrt_luci"] = _rec("NOT_APPLICABLE", "Profile does not include OpenWrt")
+        checks["openwrt_build_stamp"] = _rec("NOT_APPLICABLE", "Profile does not include OpenWrt")
         checks["openclash_9090"] = _rec("NOT_APPLICABLE", "Profile does not include OpenWrt")
     elif not test_ow:
         checks["openwrt_ssh"] = _rec("NOT_TESTED", f"Target is currently booted into Android {expected_android_slot}")
         checks["openwrt_slot_b"] = _rec("NOT_TESTED", f"Target is currently booted into Android {expected_android_slot}")
         checks["openwrt_luci"] = _rec("NOT_TESTED", f"Target is currently booted into Android {expected_android_slot}")
+        checks["openwrt_build_stamp"] = _rec("NOT_TESTED", "Inactive slot")
         checks["openclash_9090"] = _rec("NOT_TESTED" if check_openclash else "NOT_APPLICABLE", "Inactive slot")
     else:
         if not ow_reachable:
@@ -405,6 +438,7 @@ def evaluate_e2e_checks(
             checks["openwrt_ssh"] = _rec("FAIL", reason)
             checks["openwrt_slot_b"] = _rec("FAIL", "OpenWrt SSH unavailable")
             checks["openwrt_luci"] = _rec("FAIL", "OpenWrt unreachable")
+            checks["openwrt_build_stamp"] = _rec("FAIL", "OpenWrt unreachable")
             checks["openclash_9090"] = _rec("FAIL" if check_openclash else "NOT_APPLICABLE", "OpenWrt unreachable")
         else:
             model_val = openwrt.get("model")
@@ -428,6 +462,23 @@ def evaluate_e2e_checks(
                 "PASS" if luci_ok else "FAIL",
                 luci_detail,
             )
+            stamp = openwrt.get("build_stamp") or {}
+            stamp_commit = str(stamp.get("KIT_COMMIT") or "").strip()
+            if stamp_commit:
+                stamp_ref = str(stamp.get("KIT_REF") or "?")
+                plan_sha = str(stamp.get("PLAN_SHA256") or "")
+                checks["openwrt_build_stamp"] = _rec(
+                    "PASS",
+                    f"kit_commit={stamp_commit} ref={stamp_ref} plan_sha256={(plan_sha[:12] + '…') if len(plan_sha) > 12 else plan_sha or 'none'}"
+                    f" provisioned_at={stamp.get('PROVISIONED_AT', '?')}",
+                )
+            else:
+                # Not a failure: units provisioned before build stamps existed simply cannot report provenance.
+                checks["openwrt_build_stamp"] = _rec(
+                    "NOT_TESTED",
+                    "no /etc/f50pro/build-stamp: this unit cannot report which kit revision provisioned it "
+                    "(re-run provision-openwrt to record it)",
+                )
             if check_openclash:
                 oc_9090 = bool(openwrt.get("openclash_9090_listening"))
                 oc_dns_ok = openwrt.get("openclash_dns_ok", True) is not False

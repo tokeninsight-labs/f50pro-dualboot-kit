@@ -262,6 +262,7 @@ def test_openwrt_updater_assets_engine_allowlist_syntax_and_rollback(tmp_path: P
         return (0, "", "")
 
     with (
+        patch("provision_openwrt._ensure_build_stamp", return_value={"path": "/etc/f50pro/build-stamp", "read_back_verified": True}),
         patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": pub_hex}),
         patch.object(po, "detect_host_platform", return_value="linux-x64"),
         patch.object(po, "wait_for_openwrt_ssh", return_value=MagicMock()),

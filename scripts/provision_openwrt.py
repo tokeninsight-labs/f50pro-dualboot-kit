@@ -999,6 +999,105 @@ WIFI_REPEATER_FILES: tuple[tuple[str, str, int], ...] = (
 )
 
 
+BUILD_STAMP_PATH = "/etc/f50pro/build-stamp"
+BUILD_STAMP_VERSION = "1"
+
+
+def _local_kit_build_info() -> dict[str, str]:
+    """Identify this kit checkout without failing when git is absent (tarball / frozen GUI build)."""
+    info = {"commit": "", "ref": "", "describe": ""}
+
+    def _git(*args: str) -> str:
+        try:
+            res = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), *args],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except Exception:
+            return ""
+        return (res.stdout or "").strip() if res.returncode == 0 else ""
+
+    info["commit"] = _git("rev-parse", "--short=12", "HEAD")
+    info["ref"] = _git("rev-parse", "--abbrev-ref", "HEAD")
+    info["describe"] = _git("describe", "--tags", "--always", "--dirty")
+    if not info["describe"] and info["commit"]:
+        info["describe"] = info["commit"]
+    return info
+
+
+def render_build_stamp(fields: dict[str, str]) -> str:
+    """Render the device-side provenance stamp as stable `KEY=value` lines."""
+    ordered = [
+        "STAMP_VERSION",
+        "KIT_COMMIT",
+        "KIT_REF",
+        "KIT_DESCRIBE",
+        "PROFILE",
+        "PLAN_SHA256",
+        "PROVISIONED_AT",
+    ]
+    lines: list[str] = []
+    for key in ordered:
+        if key in fields:
+            lines.append(f"{key}={fields[key]}")
+    for key in sorted(set(fields) - set(ordered)):
+        lines.append(f"{key}={fields[key]}")
+    return "\n".join(lines) + "\n"
+
+
+def _ensure_build_stamp(
+    ssh,
+    sftp,
+    *,
+    profile_id: str,
+    plan_obj: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Write /etc/f50pro/build-stamp recording which kit produced this device, then read it back.
+
+    Without this stamp a flashed unit has no way to report the kit revision it was provisioned with:
+    the image itself only carries upstream pack metadata (/etc/mu300/image-version, /etc/f50pro-rootfs-id).
+    """
+    plan_sha = ""
+    if isinstance(plan_obj, dict):
+        try:
+            canonical = json.dumps(plan_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            plan_sha = hashlib.sha256(canonical).hexdigest()
+        except Exception:
+            plan_sha = ""
+    build = _local_kit_build_info()
+    fields = {
+        "STAMP_VERSION": BUILD_STAMP_VERSION,
+        "KIT_COMMIT": build["commit"] or "unknown",
+        "KIT_REF": build["ref"] or "unknown",
+        "KIT_DESCRIBE": build["describe"] or "unknown",
+        "PROFILE": profile_id,
+        "PLAN_SHA256": plan_sha or "none",
+        "PROVISIONED_AT": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    payload = render_build_stamp(fields).encode("utf-8")
+    ssh_run(ssh, "mkdir -p /etc/f50pro && chmod 755 /etc/f50pro", timeout=15)
+    sftp_put_bytes(sftp, payload, BUILD_STAMP_PATH, mode=0o644)
+    expected = payload.decode("utf-8").strip()
+    _, back, _ = ssh_run(ssh, f"cat {BUILD_STAMP_PATH} 2>/dev/null || true", check=False, timeout=15)
+    got = (back or "").strip()
+    if got != expected:
+        # Content mismatch means something rewrote/clobbered the file: never accept it silently.
+        if got:
+            raise RuntimeError(
+                f"Build stamp read-back mismatch at {BUILD_STAMP_PATH}: wrote {expected!r}, read {got!r}"
+            )
+        # Empty read-back: the upload may still be fine (channel/file-visibility quirk). Report it, do not fail.
+        return {
+            "path": BUILD_STAMP_PATH,
+            "fields": fields,
+            "read_back_verified": False,
+            "note": "read-back returned empty; stamp written but not confirmed",
+        }
+    return {"path": BUILD_STAMP_PATH, "fields": fields, "read_back_verified": True}
+
+
 def _ensure_wifi_repeater(ssh, sftp) -> dict[str, Any]:
     """Install F50 Pro concurrent AP+STA Wi-Fi repeater daemon, hotplug hook, rpcd backend, and mobile-friendly LuCI UI."""
     rep_dir = ASSETS_DIR / "openwrt-patch" / "wifi-repeater"
@@ -2927,6 +3026,9 @@ def provision_openwrt(
         finally:
             ssh2.close()
 
+    # Record provenance LAST: a failed/incomplete provisioning must never leave a stamp behind.
+    stamp_res = _ensure_build_stamp(ssh, sftp, profile_id=profile_id, plan_obj=plan_obj)
+
     result = {
         "status": "OPENWRT_PROVISIONED",
         "board_id": board_id,
@@ -2935,6 +3037,7 @@ def provision_openwrt(
         "board6_card_sha256": board6_sha,
         "ui_patches": ui_res,
         "buttons": btn_res,
+        "build_stamp": stamp_res,
         "wifi_repeater": repeater_res,
         "openwrt_updater": updater_res,
         "modular_openwrt": modular_info,
