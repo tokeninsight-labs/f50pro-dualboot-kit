@@ -62,6 +62,62 @@ BUILD_STAMP_KEYS = (
 )
 
 
+USER_BACKEND_KEYS = (
+    "uplink_obj",
+    "sim_obj",
+    "uplink_status",
+    "sim_status",
+    "uplink_dir",
+    "acl",
+)
+
+
+def _json_or_empty(raw: str | None) -> dict:
+    """Parse a JSON object from a probe field; return {} when it is not a clean object."""
+    text = (raw or "").strip()
+    if not text:
+        return {}
+    try:
+        val = json.loads(text)
+    except Exception:
+        return {}
+    return val if isinstance(val, dict) else {}
+
+
+ACL_FORBIDDEN = ("openclash", "unisoc", "f50pro-updater", "f50pro-addons", "file", "password")
+
+
+def _acl_problem(raw: str) -> str:
+    """Return a human-readable problem when the restricted-user ACL group is missing or over-grants."""
+    doc = _json_or_empty(raw)
+    group = doc.get("f50pro-user") if isinstance(doc, dict) else None
+    if not isinstance(group, dict):
+        return "ACL file has no f50pro-user group"
+    blob = json.dumps(group, ensure_ascii=False).lower()
+    for bad in ACL_FORBIDDEN:
+        if bad in blob:
+            return f"ACL group grants forbidden capability ({bad})"
+    write_uci = ((group.get("write") or {}).get("uci")) or []
+    if list(write_uci) != ["wireless"]:
+        return f"ACL write.uci must be ['wireless'], got {list(write_uci)!r}"
+    return ""
+
+
+def _parse_user_backend(raw: str | None) -> dict[str, str]:
+    """Parse the restricted-user backend probe; return {} unless it carries that probe's own keys."""
+    fields: dict[str, str] = {}
+    for line in (raw or "").splitlines():
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key in USER_BACKEND_KEYS:
+            fields[key] = value.strip()
+    if not fields or not any(fields.get(k) for k in ("uplink_obj", "sim_obj", "uplink_dir", "acl")):
+        return {}
+    return fields
+
+
 def _parse_build_stamp(raw: str | None) -> dict[str, str]:
     """Parse `/etc/f50pro/build-stamp`; return {} unless it carries the stamp's own keys."""
     fields: dict[str, str] = {}
@@ -240,6 +296,21 @@ def _probe_openwrt(
         stamp_fields = _parse_build_stamp(stamp_out)
         if stamp_fields:
             report["build_stamp"] = stamp_fields
+        _, back_out, _ = ssh_run(
+            ssh,
+            "printf 'uplink_obj=%s\\nsim_obj=%s\\nuplink_status=%s\\nsim_status=%s\\n"
+            "uplink_dir=%s\\nacl=%s\\n' "
+            "\"$(ubus list f50pro-uplink 2>/dev/null | tr '\\n' ' ')\" "
+            "\"$(ubus list f50pro-sim 2>/dev/null | tr '\\n' ' ')\" "
+            "\"$(ubus call f50pro-uplink status 2>/dev/null | tr '\\n' ' ')\" "
+            "\"$(ubus call f50pro-sim status 2>/dev/null | tr '\\n' ' ')\" "
+            "\"$([ -d /etc/f50pro/uplink ] && echo 1 || echo 0)\" "
+            "\"$(cat /usr/share/rpcd/acl.d/f50pro-user.json 2>/dev/null | tr '\\n' ' ')\"",
+            check=False,
+        )
+        user_backend = _parse_user_backend(back_out)
+        if user_backend:
+            report["user_backend"] = user_backend
         if check_openclash:
             oc_rc, oc_out, _ = ssh_run(
                 ssh,
@@ -425,12 +496,16 @@ def evaluate_e2e_checks(
         checks["openwrt_slot_b"] = _rec("NOT_APPLICABLE", "Profile does not include OpenWrt")
         checks["openwrt_luci"] = _rec("NOT_APPLICABLE", "Profile does not include OpenWrt")
         checks["openwrt_build_stamp"] = _rec("NOT_APPLICABLE", "Profile does not include OpenWrt")
+        for _k in ("openwrt_uplink_ubus", "openwrt_sim_ubus", "openwrt_uplink_acl"):
+            checks[_k] = _rec("NOT_APPLICABLE", "Profile does not include OpenWrt")
         checks["openclash_9090"] = _rec("NOT_APPLICABLE", "Profile does not include OpenWrt")
     elif not test_ow:
         checks["openwrt_ssh"] = _rec("NOT_TESTED", f"Target is currently booted into Android {expected_android_slot}")
         checks["openwrt_slot_b"] = _rec("NOT_TESTED", f"Target is currently booted into Android {expected_android_slot}")
         checks["openwrt_luci"] = _rec("NOT_TESTED", f"Target is currently booted into Android {expected_android_slot}")
         checks["openwrt_build_stamp"] = _rec("NOT_TESTED", "Inactive slot")
+        for _k in ("openwrt_uplink_ubus", "openwrt_sim_ubus", "openwrt_uplink_acl"):
+            checks[_k] = _rec("NOT_TESTED", "Inactive slot")
         checks["openclash_9090"] = _rec("NOT_TESTED" if check_openclash else "NOT_APPLICABLE", "Inactive slot")
     else:
         if not ow_reachable:
@@ -439,6 +514,8 @@ def evaluate_e2e_checks(
             checks["openwrt_slot_b"] = _rec("FAIL", "OpenWrt SSH unavailable")
             checks["openwrt_luci"] = _rec("FAIL", "OpenWrt unreachable")
             checks["openwrt_build_stamp"] = _rec("FAIL", "OpenWrt unreachable")
+            for _k in ("openwrt_uplink_ubus", "openwrt_sim_ubus", "openwrt_uplink_acl"):
+                checks[_k] = _rec("FAIL", "OpenWrt unreachable")
             checks["openclash_9090"] = _rec("FAIL" if check_openclash else "NOT_APPLICABLE", "OpenWrt unreachable")
         else:
             model_val = openwrt.get("model")
@@ -478,6 +555,50 @@ def evaluate_e2e_checks(
                     "NOT_TESTED",
                     "no /etc/f50pro/build-stamp: this unit cannot report which kit revision provisioned it "
                     "(re-run provision-openwrt to record it)",
+                )
+            backend = openwrt.get("user_backend") or {}
+            uplink_expected = str(backend.get("uplink_dir") or "") == "1"
+            uplink_obj = str(backend.get("uplink_obj") or "")
+            sim_obj = str(backend.get("sim_obj") or "")
+            if not uplink_expected:
+                checks["openwrt_uplink_ubus"] = _rec(
+                    "NOT_TESTED",
+                    "no /etc/f50pro/uplink: unit predates the restricted-user backend (re-run provision-openwrt)",
+                )
+                checks["openwrt_sim_ubus"] = _rec("NOT_TESTED", "no /etc/f50pro/uplink: backend not installed")
+            else:
+                uplink_status = _json_or_empty(backend.get("uplink_status"))
+                if uplink_obj and isinstance(uplink_status, dict) and uplink_status.get("state") is not None:
+                    checks["openwrt_uplink_ubus"] = _rec(
+                        "PASS",
+                        f"state={uplink_status.get('state')} enabled={uplink_status.get('enabled')}"
+                        + (f" error={uplink_status.get('error')}" if uplink_status.get("error") else ""),
+                    )
+                else:
+                    checks["openwrt_uplink_ubus"] = _rec(
+                        "FAIL",
+                        f"f50pro-uplink registered={bool(uplink_obj)} status={backend.get('uplink_status')!r}"[:400],
+                    )
+                sim_status = _json_or_empty(backend.get("sim_status"))
+                if sim_obj and isinstance(sim_status, dict) and "supported" in sim_status:
+                    supported = bool(sim_status.get("supported"))
+                    checks["openwrt_sim_ubus"] = _rec(
+                        "PASS",
+                        f"supported={supported}"
+                        + (f" reason={sim_status.get('reason')}" if not supported and sim_status.get("reason") else ""),
+                    )
+                else:
+                    checks["openwrt_sim_ubus"] = _rec(
+                        "FAIL",
+                        f"f50pro-sim registered={bool(sim_obj)} status={backend.get('sim_status')!r}"[:400],
+                    )
+            acl_raw = str(backend.get("acl") or "")
+            if not acl_raw:
+                checks["openwrt_uplink_acl"] = _rec("NOT_TESTED", "no /usr/share/rpcd/acl.d/f50pro-user.json")
+            else:
+                acl_problem = _acl_problem(acl_raw)
+                checks["openwrt_uplink_acl"] = (
+                    _rec("FAIL", acl_problem) if acl_problem else _rec("PASS", "group f50pro-user grants whitelist only")
                 )
             if check_openclash:
                 oc_9090 = bool(openwrt.get("openclash_9090_listening"))

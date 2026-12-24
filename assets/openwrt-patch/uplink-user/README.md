@@ -93,6 +93,12 @@ UPLINK_IPSEC_PSK=
 
 ## 安装
 
+**正常路径：`provision-openwrt` 自动安装**（`_ensure_uplink_user`）——上传资产 → `sh -n` 语法闸门 →
+执行 `install.sh` → 等 rpcd 注册 → 读两个服务的 `status`。账号密码默认取本次应用的 root 密码，
+可用 `--user-account-password` 指定不同值。
+
+手工安装（调试/单机热装）：
+
 ```sh
 ./install.sh --dry-run                        # 先看要做什么
 ./install.sh --user-password '<打印在机身的密码>'   # 装服务 + 建 user 账号
@@ -106,7 +112,7 @@ ubus call f50pro-uplink status                # 自检
 
 | 部分 | 状态 |
 |---|---|
-| 状态机 / 路由 / kill-switch / rpcd 协议 / ACL | ✅ 已实现，离线桩测通过 |
+| 状态机 / 路由 / kill-switch / rpcd 协议 / ACL | ✅ 已实现；`provision-openwrt` 自动安装并校验 rpcd 注册 |
 | L2TP 连接器（xl2tpd + ppp + 可选 strongswan） | ⚠️ 代码完成但**未实测**（缺真实服务端参数）；缺依赖返回 `missing_dependency:*` |
 | SIM 槽位 | ⚠️ **保守探测**：厂商方法名未知时返回 `supported:false`，候选有歧义时拒绝调用写接口 |
 

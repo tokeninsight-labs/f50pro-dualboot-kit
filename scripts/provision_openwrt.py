@@ -999,6 +999,98 @@ WIFI_REPEATER_FILES: tuple[tuple[str, str, int], ...] = (
 )
 
 
+UPLINK_USER_FILES: tuple[tuple[str, str, int], ...] = (
+    ("f50pro-uplink.rpcd", "/usr/libexec/rpcd/f50pro-uplink", 0o755),
+    ("f50pro-sim.rpcd", "/usr/libexec/rpcd/f50pro-sim", 0o755),
+    ("f50pro-uplink.sh", "/usr/libexec/f50pro-uplink.sh", 0o755),
+    ("f50pro-uplink-connector.sh", "/usr/libexec/f50pro-uplink-connector.sh", 0o755),
+    ("f50pro-uplink.init", "/etc/init.d/f50pro-uplink", 0o755),
+    ("f50pro-user.acl.json", "/usr/share/rpcd/acl.d/f50pro-user.json", 0o644),
+)
+UPLINK_USER_STAGE = "/tmp/f50pro-uplink-user"
+
+
+def _ensure_uplink_user(
+    ssh,
+    sftp,
+    *,
+    user_password: str | None = None,
+    user_name: str = "user",
+) -> dict[str, Any]:
+    """Install the restricted-user services (f50pro-uplink / f50pro-sim + ACL group).
+
+    Services are always installed; the restricted account (`user`, shell /bin/false) is only created
+    when a password is available. Without it the user-facing page can load but nobody can log in.
+    """
+    src = ASSETS_DIR / "openwrt-patch" / "uplink-user"
+    uploaded: list[str] = []
+    for local_name, remote_path, mode in UPLINK_USER_FILES:
+        try:
+            data = read_verified_asset_bytes(src / local_name).replace(b"\r\n", b"\n")
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"Missing uplink-user asset {src / local_name}") from exc
+        sftp_put_bytes(sftp, data, remote_path, mode=mode)
+        uploaded.append(remote_path)
+
+    # These are executed by busybox ash on the device: syntax-check with the same shell family first.
+    ssh_run(
+        ssh,
+        "sh -n /usr/libexec/f50pro-uplink.sh && "
+        "sh -n /usr/libexec/f50pro-uplink-connector.sh && "
+        "sh -n /usr/libexec/rpcd/f50pro-uplink && "
+        "sh -n /usr/libexec/rpcd/f50pro-sim && "
+        "sh -n /etc/init.d/f50pro-uplink",
+        timeout=30,
+    )
+
+    # Idempotent installer: dirs/permissions, ACL group, rpcd login mapping, service enable+restart.
+    ssh_run(ssh, f"rm -rf {UPLINK_USER_STAGE} && mkdir -p {UPLINK_USER_STAGE}", timeout=15)
+    stage_files = [name for name, _remote, _mode in UPLINK_USER_FILES] + ["install.sh"]
+    for name in stage_files:
+        data = read_verified_asset_bytes(src / name).replace(b"\r\n", b"\n")
+        sftp_put_bytes(sftp, data, f"{UPLINK_USER_STAGE}/{name}", mode=0o755 if name.endswith((".sh", ".rpcd", ".init")) else 0o644)
+
+    install_cmd = f"cd {UPLINK_USER_STAGE} && sh install.sh"
+    if user_password:
+        install_cmd += f" --user-password {_shq(user_password)} --user-name {_shq(user_name)}"
+    user_account = "skipped_no_password"
+    try:
+        ssh_run(ssh, install_cmd, timeout=90)
+        user_account = "created_or_updated" if user_password else "skipped_no_password"
+    finally:
+        ssh_run(ssh, f"rm -rf {UPLINK_USER_STAGE}", check=False, timeout=15)
+
+    # rpcd must register both plugins before we can claim the feature is live.
+    _, ubus_out, _ = ssh_run(
+        ssh,
+        'i=0; while [ "$i" -lt 15 ]; do '
+        'ubus list f50pro-uplink >/dev/null 2>&1 && ubus list f50pro-sim >/dev/null 2>&1 && break; '
+        'i=$((i+1)); sleep 1; done; '
+        'ubus list f50pro-uplink >/dev/null 2>&1 && ubus list f50pro-sim >/dev/null 2>&1 && echo UPLINK_UBUS_OK || echo UPLINK_UBUS_MISSING',
+        check=False,
+        timeout=40,
+    )
+    if "UPLINK_UBUS_OK" not in (ubus_out or ""):
+        raise RuntimeError("f50pro-uplink / f50pro-sim did not register with rpcd within 15s after install")
+
+    statuses: dict[str, Any] = {}
+    for obj in ("f50pro-uplink", "f50pro-sim"):
+        _, raw, _ = ssh_run(ssh, f"ubus call {obj} status 2>/dev/null || true", check=False, timeout=20)
+        try:
+            parsed = json.loads((raw or "").strip() or "{}")
+        except Exception:
+            parsed = {"raw": (raw or "").strip()[:200]}
+        statuses[obj] = parsed if isinstance(parsed, dict) else {"raw": parsed}
+
+    return {
+        "installed": True,
+        "files": uploaded,
+        "user_account": user_account,
+        "user_name": user_name,
+        "status": statuses,
+    }
+
+
 BUILD_STAMP_PATH = "/etc/f50pro/build-stamp"
 BUILD_STAMP_VERSION = "1"
 
@@ -2565,6 +2657,7 @@ def provision_openwrt(
     skip_openwrt_updater: bool = False,
     allow_planless_dev: bool = False,
     ssh_host_key_sha256: str | None = None,
+    user_account_password: str | None = None,
 ) -> dict[str, Any]:
     """Configure OpenWrt after flashing, binding target backup/unit identity unless allow_planless_dev=True."""
     if profile_id not in PROFILES or not PROFILES[profile_id]["openwrt"]:
@@ -3026,6 +3119,13 @@ def provision_openwrt(
         finally:
             ssh2.close()
 
+    # Restricted-user services (user-facing backend): install once the admin surface is settled.
+    # The restricted account's password defaults to the root password applied in this run (units whose label
+    # carries one password use the same value); pass user_account_password to keep them different.
+    uplink_pw = user_account_password or applied_pw
+    uplink_res = _ensure_uplink_user(ssh, sftp, user_password=uplink_pw, user_name="user")
+    uplink_res["password_source"] = "explicit" if user_account_password else ("root" if applied_pw else "none")
+
     # Record provenance LAST: a failed/incomplete provisioning must never leave a stamp behind.
     stamp_res = _ensure_build_stamp(ssh, sftp, profile_id=profile_id, plan_obj=plan_obj)
 
@@ -3038,6 +3138,7 @@ def provision_openwrt(
         "ui_patches": ui_res,
         "buttons": btn_res,
         "build_stamp": stamp_res,
+        "uplink_user": uplink_res,
         "wifi_repeater": repeater_res,
         "openwrt_updater": updater_res,
         "modular_openwrt": modular_info,
@@ -3083,6 +3184,10 @@ def main() -> int:
     parser.add_argument("--credentials-file", type=Path, help="Optional openwrt-credentials.json for retries after password rotation")
     parser.add_argument("--ssh-host-key-sha256", help="Optional pinned SHA-256 host key hex digest for OpenWrt SSH")
     parser.add_argument("--skip-openwrt-updater", action="store_true", help="Skip installing OpenWrt in-device patch updater")
+    parser.add_argument(
+        "--user-account-password",
+        help="Password for the restricted user account (default: the root password applied in this run)",
+    )
     args = parser.parse_args()
 
     out = None
@@ -3115,6 +3220,7 @@ def main() -> int:
         credentials_file=cred_p,
         plan_path=plan_p,
         skip_openwrt_updater=bool(args.skip_openwrt_updater),
+        user_account_password=args.user_account_password,
         ssh_host_key_sha256=args.ssh_host_key_sha256,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))

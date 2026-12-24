@@ -1,0 +1,190 @@
+"""设备侧后端（f50pro-uplink / f50pro-sim + ACL）的接线：
+
+覆盖：
+  1. _ensure_uplink_user 上传全部资产并落到正确路径/权限
+  2. 安装前先过 sh -n（busybox ash 语法闸门）
+  3. 账号密码只出现在 install.sh 调用里，不出现在返回值（不落日志）
+  4. rpcd 未注册 → 报错（不能"装完就算成功"）
+  5. verify 的三个新检查项：uplink / sim_ubus / acl
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+SCRIPTS = REPO / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import provision_openwrt as po  # noqa: E402
+from verify_e2e import evaluate_e2e_checks  # noqa: E402
+
+ASSET_DIR = REPO / "assets" / "openwrt-patch" / "uplink-user"
+
+
+class _FakeSFTP:
+    def __init__(self) -> None:
+        self.files: dict[str, tuple[bytes, int]] = {}
+
+    def put(self, data: bytes, remote_path: str, *, mode: int) -> None:
+        self.files[remote_path] = (data, mode)
+
+
+def _wire(monkeypatch: pytest.MonkeyPatch, *, ubus_ok: bool, status_payload: dict | None = None):
+    cmds: list[str] = []
+    sftp = _FakeSFTP()
+
+    def _put(_sftp, data, remote_path, *, mode=0o644):
+        sftp.put(data, remote_path, mode=mode)
+
+    def _ssh_run(_client, cmd, **_kw):
+        cmds.append(cmd)
+        if "echo UPLINK_UBUS_OK" in cmd or "UPLINK_UBUS_MISSING" in cmd:
+            return 0, ("UPLINK_UBUS_OK\n" if ubus_ok else "UPLINK_UBUS_MISSING\n"), ""
+        if "ubus call f50pro-uplink status" in cmd:
+            return 0, json.dumps(status_payload or {"ok": 1, "enabled": False, "state": "down"}), ""
+        if "ubus call f50pro-sim status" in cmd:
+            return 0, json.dumps({"ok": 1, "supported": False, "reason": "method_unknown"}), ""
+        return 0, "", ""
+
+    monkeypatch.setattr(po, "sftp_put_bytes", _put)
+    monkeypatch.setattr(po, "ssh_run", _ssh_run)
+    return cmds, sftp
+
+
+def test_uploads_every_asset_with_expected_path_and_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    cmds, sftp = _wire(monkeypatch, ubus_ok=True)
+    res = po._ensure_uplink_user(object(), object(), user_password="s3cret")
+    assert res["installed"] is True
+    expected = {local: (remote, mode) for local, remote, mode in po.UPLINK_USER_FILES}
+    assert len(expected) == 6
+    for _local, (remote, mode) in expected.items():
+        assert remote in sftp.files, remote
+        assert sftp.files[remote][1] == mode
+        assert sftp.files[remote][0] == (ASSET_DIR / _local).read_bytes().replace(b"\r\n", b"\n")
+
+
+def test_syntax_gate_runs_before_install(monkeypatch: pytest.MonkeyPatch) -> None:
+    cmds, _sftp = _wire(monkeypatch, ubus_ok=True)
+    po._ensure_uplink_user(object(), object(), user_password="s3cret")
+    syntax_idx = next(i for i, c in enumerate(cmds) if "sh -n /usr/libexec/f50pro-uplink.sh" in c)
+    install_idx = next(i for i, c in enumerate(cmds) if "sh install.sh" in c)
+    assert syntax_idx < install_idx, "asset syntax must be checked before the installer runs"
+
+
+def test_install_passes_password_and_cleans_stage(monkeypatch: pytest.MonkeyPatch) -> None:
+    cmds, _sftp = _wire(monkeypatch, ubus_ok=True)
+    res = po._ensure_uplink_user(object(), object(), user_password="s3cret")
+    install_cmd = next(c for c in cmds if "sh install.sh" in c)
+    assert "--user-password 's3cret'" in install_cmd
+    assert "--user-name 'user'" in install_cmd
+    assert any(c.startswith("rm -rf /tmp/f50pro-uplink-user") for c in cmds), "stage dir must be removed"
+    assert "s3cret" not in json.dumps(res), "password must never be echoed back in the result"
+
+
+def test_without_password_services_still_install_but_account_is_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
+    cmds, _sftp = _wire(monkeypatch, ubus_ok=True)
+    res = po._ensure_uplink_user(object(), object(), user_password=None)
+    install_cmd = next(c for c in cmds if "sh install.sh" in c)
+    assert "--user-password" not in install_cmd
+    assert res["user_account"] == "skipped_no_password"
+
+
+def test_missing_ubus_registration_is_fatal(monkeypatch: pytest.MonkeyPatch) -> None:
+    _wire(monkeypatch, ubus_ok=False)
+    with pytest.raises(RuntimeError, match="did not register with rpcd"):
+        po._ensure_uplink_user(object(), object(), user_password="s3cret")
+
+
+def test_status_is_collected_for_both_services(monkeypatch: pytest.MonkeyPatch) -> None:
+    _wire(monkeypatch, ubus_ok=True)
+    res = po._ensure_uplink_user(object(), object(), user_password="s3cret")
+    assert res["status"]["f50pro-uplink"]["state"] == "down"
+    assert res["status"]["f50pro-sim"]["supported"] is False
+
+
+# ---------------------------------------------------------------- verify 侧
+def _checks(openwrt: dict) -> dict:
+    rep = evaluate_e2e_checks(
+        profile_id="3-dual-full",
+        host_routes={"usb_default_route_leak": False},
+        openwrt=openwrt,
+        android={},
+        expected_active_os="openwrt",
+        expected_openwrt_slot="_b",
+        expected_android_slot="_a",
+    )
+    return rep["checks"]
+
+
+GOOD_ACL = json.dumps(
+    {
+        "f50pro-user": {
+            "read": {
+                "ubus": {
+                    "f50pro-repeater": ["status", "scan"],
+                    "f50pro-sim": ["status"],
+                    "f50pro-uplink": ["status"],
+                },
+                "uci": ["wireless", "network"],
+            },
+            "write": {"ubus": {"f50pro-repeater": ["connect", "disconnect"], "f50pro-sim": ["set_slot"], "f50pro-uplink": ["enable", "disable"]}, "uci": ["wireless"]},
+        }
+    }
+)
+
+BASE = {"reachable": True, "model": "f50pro", "slot_suffix": "_b", "luci_http_status": 200}
+
+
+def test_backend_checks_pass_on_provisioned_unit() -> None:
+    checks = _checks(
+        dict(
+            BASE,
+            user_backend={
+                "uplink_obj": "f50pro-uplink",
+                "sim_obj": "f50pro-sim",
+                "uplink_status": json.dumps({"ok": 1, "enabled": False, "state": "down"}),
+                "sim_status": json.dumps({"ok": 1, "supported": False, "reason": "method_unknown"}),
+                "uplink_dir": "1",
+                "acl": GOOD_ACL,
+            },
+        )
+    )
+    assert checks["openwrt_uplink_ubus"]["status"] == "PASS"
+    assert "state=down" in checks["openwrt_uplink_ubus"]["detail"]
+    assert checks["openwrt_sim_ubus"]["status"] == "PASS"
+    assert "supported=False" in checks["openwrt_sim_ubus"]["detail"]
+    assert checks["openwrt_uplink_acl"]["status"] == "PASS"
+
+
+def test_expected_backend_but_not_registered_fails() -> None:
+    checks = _checks(dict(BASE, user_backend={"uplink_dir": "1", "uplink_obj": "", "sim_obj": ""}))
+    assert checks["openwrt_uplink_ubus"]["status"] == "FAIL"
+    assert checks["openwrt_sim_ubus"]["status"] == "FAIL"
+
+
+def test_unit_without_backend_is_not_tested() -> None:
+    checks = _checks(dict(BASE, user_backend={"uplink_dir": "0", "uplink_obj": "", "sim_obj": ""}))
+    assert checks["openwrt_uplink_ubus"]["status"] == "NOT_TESTED"
+    assert checks["openwrt_sim_ubus"]["status"] == "NOT_TESTED"
+    assert checks["openwrt_uplink_acl"]["status"] == "NOT_TESTED"
+
+
+def test_over_granting_acl_fails() -> None:
+    bad = json.dumps({"f50pro-user": {"read": {"ubus": {"openclash": ["status"]}}, "write": {"uci": ["wireless"]}}})
+    checks = _checks(dict(BASE, user_backend={"uplink_dir": "1", "uplink_obj": "f50pro-uplink", "sim_obj": "f50pro-sim", "acl": bad}))
+    assert checks["openwrt_uplink_acl"]["status"] == "FAIL"
+    assert "forbidden" in checks["openwrt_uplink_acl"]["detail"]
+
+
+def test_acl_that_allows_network_write_fails() -> None:
+    bad = json.loads(GOOD_ACL)
+    bad["f50pro-user"]["write"]["uci"] = ["wireless", "network"]
+    checks = _checks(dict(BASE, user_backend={"uplink_dir": "1", "uplink_obj": "f50pro-uplink", "sim_obj": "f50pro-sim", "acl": json.dumps(bad)}))
+    assert checks["openwrt_uplink_acl"]["status"] == "FAIL"
+    assert "write.uci" in checks["openwrt_uplink_acl"]["detail"]
