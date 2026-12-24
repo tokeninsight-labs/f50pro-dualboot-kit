@@ -335,3 +335,144 @@ def test_status_reports_current_exit(sandbox: dict[str, Path]) -> None:
     _write_exits(sandbox)
     st = _run_uplink(sandbox, ["status"])
     assert st["exit"] == {"id": "hk-01", "label": "出口-香港-01", "region": "HK"}
+
+
+# ---------------------------------------------------------------- 6) 数据面（mihomo + TUN）
+def _add_mihomo_stub(sandbox: dict[str, Path]) -> Path:
+    """假 mihomo：记录 argv 与 config，按需创建/删除 TUN。"""
+    stub = sandbox["bin"] / "mihomo-stub"
+    stub.write_text(
+        "#!/bin/sh\n"
+        'echo "$*" >> "$MIHOMOLOG"\n'
+        'cfg=$(printf "%s\\n" "$*" | sed -n "s/.*-f //p")\n'
+        'cp "$cfg" "$MIHOMOLOG.cfg" 2>/dev/null || true\n'
+        'trap \'rm -f "$FAKE_TUN_FILE"; exit 0\' TERM INT\n'
+        '[ -n "${STUB_TUN_UP:-}" ] && : > "$FAKE_TUN_FILE"\n'
+        'while :; do sleep 1; done\n'
+    )
+    stub.chmod(0o755)
+    # ip -o link show <tun> 只在"TUN 文件存在"时成功
+    (sandbox["bin"] / "ip").write_text(
+        (sandbox["bin"] / "ip").read_text()
+        .replace('  "-o link show") printf "1: lo: <LOOPBACK> mtu 65536\\n3: ppp0: <POINTOPOINT> mtu 1400\\n" ;;',
+                 '  "-o link show f50tun0") [ -f "$FAKE_TUN_FILE" ] && printf "9: f50tun0: <POINTOPOINT,NOARP,UP> mtu 9000\\n" || exit 1 ;;\n'
+                 '  "-o link show") printf "1: lo: <LOOPBACK> mtu 65536\\n3: ppp0: <POINTOPOINT> mtu 1400\\n" ;;')
+        .replace('  "-4 addr show ppp0") [ -n "${STUB_TUNNEL_UP:-}" ]',
+                 '  "-4 addr show f50tun0") [ -f "$FAKE_TUN_FILE" ] && printf "9: f50tun0    inet 198.18.0.1/16 scope global f50tun0\\n" && exit 0 || exit 1 ;;\n'
+                 '  "-4 addr show ppp0") [ -n "${STUB_TUNNEL_UP:-}" ]')
+    )
+    return stub
+
+
+def _run_dataplane(sandbox: dict[str, Path], args: list[str], *, stub_tun: bool = True,
+                   payload: str | None = None) -> dict:
+    env = dict(os.environ)
+    env["PATH"] = f"{sandbox['bin']}:{env['PATH']}"
+    env["IPLOG"] = str(sandbox["tmp"] / "ip.log")
+    env["MIHOMOLOG"] = str(sandbox["tmp"] / "mihomo.log")
+    env["FAKE_TUN_FILE"] = str(sandbox["tmp"] / "tun.present")
+    env["F50PRO_UPLINK_STATE_DIR"] = str(sandbox["state"])
+    env["F50PRO_UPLINK_CFG_DIR"] = str(sandbox["cfg"])
+    env["F50PRO_UPLINK_CONNECTOR"] = str(sandbox["tmp"] / "no-connector")
+    env["F50PRO_UPLINK_MIHOMO_BIN"] = str(sandbox["bin"] / "mihomo-stub")
+    if stub_tun:
+        env["STUB_TUN_UP"] = "1"
+        env["STUB_PING_OK"] = "1"
+    r = subprocess.run(["sh", str(UPLINK_SH), *args], input=payload or "",
+                       capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)
+
+
+def test_mihomo_config_generated_from_selected_exit(sandbox: dict[str, Path]) -> None:
+    _add_mihomo_stub(sandbox)
+    _write_exits(sandbox)
+    (sandbox["cfg"] / "selected_exit").write_text("jp-02\n")
+    (sandbox["cfg"] / "enabled").write_text("1\n")
+    out = _run_dataplane(sandbox, ["reload"])
+    assert out["ok"] == 1
+    cfg = (sandbox["cfg"] / "mihomo" / "config.yaml").read_text()
+    assert "type: socks5" in cfg
+    assert "server: '10.0.0.2'" in cfg          # jp-02 的 host
+    assert "port: 1080" in cfg
+    assert "username: 'u2'" in cfg and "password: 'p2'" in cfg
+    assert "device: 'f50tun0'" in cfg
+    assert "auto-route: false" in cfg            # 路由由 kill-switch 独占
+    assert oct((sandbox["cfg"] / "mihomo" / "config.yaml").stat().st_mode)[-3:] == "600"
+
+
+def test_enabled_with_exit_starts_mihomo_and_routes_into_tun(sandbox: dict[str, Path]) -> None:
+    _add_mihomo_stub(sandbox)
+    _write_exits(sandbox)
+    (sandbox["cfg"] / "enabled").write_text("1\n")
+    out = _run_dataplane(sandbox, ["reload"])
+    assert out["ok"] == 1
+    st = _run_dataplane(sandbox, ["status"])
+    assert st["state"] == "up" and st["iface"] == "f50tun0"
+    log = (sandbox["tmp"] / "ip.log").read_text()
+    assert "route replace default dev f50tun0" in log
+    assert "-d " in (sandbox["tmp"] / "mihomo.log").read_text()
+
+
+def test_switch_exit_restarts_mihomo_with_new_config(sandbox: dict[str, Path]) -> None:
+    _add_mihomo_stub(sandbox)
+    _write_exits(sandbox)
+    (sandbox["cfg"] / "enabled").write_text("1\n")
+    _run_dataplane(sandbox, ["reload"])
+    first = (sandbox["tmp"] / "mihomo.log").read_text().count("-d ")
+    out = _run_dataplane(sandbox, ["set_exit"], payload='{"id":"jp-02"}')
+    assert out["current"]["id"] == "jp-02"
+    cfg = (sandbox["cfg"] / "mihomo" / "config.yaml").read_text()
+    assert "server: '10.0.0.2'" in cfg
+    assert (sandbox["tmp"] / "mihomo.log").read_text().count("-d ") > first, "换出口必须重启数据面"
+
+
+def test_disable_stops_mihomo_and_restores_direct(sandbox: dict[str, Path]) -> None:
+    _add_mihomo_stub(sandbox)
+    _write_exits(sandbox)
+    (sandbox["cfg"] / "enabled").write_text("1\n")
+    _run_dataplane(sandbox, ["reload"])
+    _run_dataplane(sandbox, ["disable"])
+    st = _run_dataplane(sandbox, ["status"])
+    assert st["enabled"] == 0 and st["state"] == "down"
+    log = (sandbox["tmp"] / "ip.log").read_text()
+    assert "via 10.0.0.1" in log.split("dev f50tun0")[-1]
+
+
+def test_without_exit_selection_falls_back_to_connector_path(sandbox: dict[str, Path]) -> None:
+    _add_mihomo_stub(sandbox)
+    _write_exits(sandbox, None)          # 没有出口池
+    (sandbox["cfg"] / "enabled").write_text("1\n")
+    (sandbox["cfg"] / "config.env").write_text("UPLINK_L2TP_SERVER=\n")
+    _run_dataplane(sandbox, ["reload"])
+    st = _run_dataplane(sandbox, ["status"])
+    assert st["state"] == "error" and st["error"] == "not_configured"
+    assert not (sandbox["cfg"] / "mihomo" / "config.yaml").exists()
+
+
+def test_conflicting_mihomo_instance_blocks_and_reports(sandbox: dict[str, Path]) -> None:
+    """设备上还有 OpenClash 的 mihomo 时，不得抢 TUN —— 直接断网并报 conflict:openclash。"""
+    _add_mihomo_stub(sandbox)
+    _write_exits(sandbox)
+    (sandbox["cfg"] / "enabled").write_text("1\n")
+    # 造一个"别的" clash_meta 进程：pidof 桩返回 pid，/proc 不可用时按 cmdline 判定
+    (sandbox["bin"] / "pidof").write_text("#!/bin/sh\necho 4242\n")
+    (sandbox["bin"] / "pidof").chmod(0o755)
+    env = dict(os.environ)
+    env.update({
+        "PATH": f"{sandbox['bin']}:{env['PATH']}",
+        "IPLOG": str(sandbox["tmp"] / "ip.log"),
+        "MIHOMOLOG": str(sandbox["tmp"] / "mihomo.log"),
+        "FAKE_TUN_FILE": str(sandbox["tmp"] / "tun.present"),
+        "F50PRO_UPLINK_STATE_DIR": str(sandbox["state"]),
+        "F50PRO_UPLINK_CFG_DIR": str(sandbox["cfg"]),
+        "F50PRO_UPLINK_CONNECTOR": str(sandbox["tmp"] / "no-connector"),
+        "F50PRO_UPLINK_MIHOMO_BIN": str(sandbox["bin"] / "mihomo-stub"),
+    })
+    r = subprocess.run(["sh", str(UPLINK_SH), "reload"], capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    st = json.loads(subprocess.run(["sh", str(UPLINK_SH), "status"], capture_output=True,
+                                   text=True, env=env).stdout)
+    assert st["state"] == "error" and st["error"] == "conflict:openclash"
+    assert "route replace default blackhole" in (sandbox["tmp"] / "ip.log").read_text()
+    assert not (sandbox["cfg"] / "mihomo" / "config.yaml").exists(), "冲突时不得启动自己的数据面"

@@ -27,6 +27,7 @@ IP="${F50PRO_UPLINK_IP:-ip}"
 PING="${F50PRO_UPLINK_PING:-ping}"
 LOGGER="${F50PRO_UPLINK_LOGGER:-logger}"
 CONNECTOR="${F50PRO_UPLINK_CONNECTOR:-/usr/libexec/f50pro-uplink-connector.sh}"
+MIHOMO_BIN_OVERRIDE="${F50PRO_UPLINK_MIHOMO_BIN:-}"
 
 STATE_FILE="$STATE_DIR/f50pro-uplink.state"
 WAN_SAVED="$STATE_DIR/f50pro-uplink.wan"
@@ -34,6 +35,10 @@ ENABLED_FILE="$CFG_DIR/enabled"
 CONFIG_FILE="$CFG_DIR/config.env"
 EXITS_FILE="$CFG_DIR/exits.json"
 SELECTED_FILE="$CFG_DIR/selected_exit"
+MIHOMO_DIR="$CFG_DIR/mihomo"
+MIHOMO_CFG="$MIHOMO_DIR/config.yaml"
+MIHOMO_PID="$STATE_DIR/f50pro-uplink-mihomo.pid"
+MIHOMO_LOG="$STATE_DIR/f50pro-uplink-mihomo.log"
 
 log() { "$LOGGER" -t f50pro-uplink "$*" 2>/dev/null || true; }
 
@@ -153,19 +158,193 @@ tunnel_healthy() {
     "$PING" -c 1 -W 2 -I "$_if" "$_probe" >/dev/null 2>&1
 }
 
+# ---------- 数据面：mihomo（socks5 出站 + TUN）----------
+# 只做"LAN → TUN → socks5 → 真实网络"这一段；外层 L2TP 由 connector 负责（可叠加）。
+mihomo_bin() {
+    _b="$(cfg UPLINK_MIHOMO_BIN "")"
+    [ -n "$_b" ] && { printf '%s' "$_b"; return 0; }
+    [ -n "$MIHOMO_BIN_OVERRIDE" ] && { printf '%s' "$MIHOMO_BIN_OVERRIDE"; return 0; }
+    for _c in /etc/f50pro/uplink/mihomo/mihomo /etc/openclash/core/clash_meta; do
+        [ -x "$_c" ] && { printf '%s' "$_c"; return 0; }
+    done
+    return 1
+}
+
+tun_iface() { cfg UPLINK_TUN_IFACE f50tun0; }
+
+mihomo_running() {
+    [ -r "$MIHOMO_PID" ] || return 1
+    _p="$(head -1 "$MIHOMO_PID" 2>/dev/null)"
+    [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null
+}
+
+yaml_quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/''/g")"; }
+
+write_mihomo_config() {   # write_mihomo_config <exit-id> → 0/1
+    _id="$1"
+    _host="$(exit_field "$_id" host)"
+    _port="$(exit_field "$_id" port)"
+    _user="$(exit_field "$_id" user)"
+    _pass="$(exit_field "$_id" pass)"
+    [ -n "$_host" ] && [ -n "$_port" ] || return 1
+    _tun="$(tun_iface)"
+    mkdir -p "$MIHOMO_DIR" 2>/dev/null || return 1
+    _tmp="$MIHOMO_CFG.tmp"
+    {
+        printf 'mode: global\n'
+        printf 'log-level: warning\n'
+        printf 'ipv6: false\n'
+        printf 'allow-lan: false\n'
+        printf 'mixed-port: 0\n'
+        printf 'proxies:\n'
+        printf '  - name: exit\n'
+        printf '    type: socks5\n'
+        printf '    server: %s\n' "$(yaml_quote "$_host")"
+        printf '    port: %s\n' "$_port"
+        if [ -n "$_user" ]; then printf '    username: %s\n' "$(yaml_quote "$_user")"; fi
+        if [ -n "$_pass" ]; then printf '    password: %s\n' "$(yaml_quote "$_pass")"; fi
+        printf '    udp: false\n'
+        printf 'proxy-groups:\n'
+        printf '  - name: GLOBAL\n'
+        printf '    type: select\n'
+        printf '    proxies:\n'
+        printf "      - 'exit'\n"
+        printf 'tun:\n'
+        printf '  enable: true\n'
+        printf '  device: %s\n' "$(yaml_quote "$_tun")"
+        printf '  stack: gvisor\n'
+        printf '  auto-route: false\n'
+        printf '  auto-detect-interface: false\n'
+        printf 'rules: []\n'
+    } > "$_tmp" 2>/dev/null || return 1
+    chmod 600 "$_tmp" 2>/dev/null || true
+    mv -f "$_tmp" "$MIHOMO_CFG" || return 1
+    return 0
+}
+
+mihomo_start() {   # mihomo_start <exit-id>
+    _id="$1"
+    mihomo_bin >/dev/null 2>&1 || return 1
+    write_mihomo_config "$_id" || return 1
+    mihomo_stop
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
+    ( cd "$MIHOMO_DIR" && "$(mihomo_bin)" -d "$MIHOMO_DIR" -f "$MIHOMO_CFG" >"$MIHOMO_LOG" 2>&1 & echo $! ) \
+        > "$MIHOMO_PID" 2>/dev/null || return 1
+    # 等 TUN 设备出现（最多 ~6s）
+    _i=0
+    while [ "$_i" -lt 6 ]; do
+        "$IP" -o link show "$(tun_iface)" >/dev/null 2>&1 && return 0
+        _i=$((_i + 1)); sleep 1
+    done
+    return 1
+}
+
+# 设备上是否还有别的 mihomo 实例（OpenClash 等）在占用 TUN/路由
+other_mihomo_running() {
+    for _p in $(pidof clash_meta clash 2>/dev/null); do
+        _cmd="$(tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null || true)"
+        case "$_cmd" in
+            *"$MIHOMO_CFG"*) : ;;   # 我们自己
+            *) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+mihomo_stop() {
+    if mihomo_running; then
+        _p="$(head -1 "$MIHOMO_PID" 2>/dev/null)"
+        kill "$_p" 2>/dev/null || true
+        _i=0
+        while [ "$_i" -lt 3 ] && kill -0 "$_p" 2>/dev/null; do _i=$((_i + 1)); sleep 1; done
+        kill -9 "$_p" 2>/dev/null || true
+    fi
+    rm -f "$MIHOMO_PID" 2>/dev/null || true
+    # pid 文件丢失时兜底：按 cmdline 匹配自己的配置文件，收掉残留（不碰 OpenClash）
+    for _p in $(pidof clash_meta 2>/dev/null); do
+        _cmd="$(tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null || true)"
+        case "$_cmd" in
+            *"$MIHOMO_CFG"*) kill "$_p" 2>/dev/null || true ;;
+        esac
+    done
+}
+
+tun_ready() { "$IP" -o link show "$(tun_iface)" >/dev/null 2>&1; }
+
 connector() {   # up|down|status
     [ -x "$CONNECTOR" ] || { printf 'missing_connector'; return 1; }
     "$CONNECTOR" "$1"
 }
 
 # ---------- 状态机 ----------
+has_exit_selection() {
+    exits_present || return 1
+    _sid="$(selected_id)"
+    [ -n "$_sid" ] || return 1
+    [ -n "$(exit_field "$_sid" host)" ]
+}
+
+# socks5 服务器必须走 WAN 主机路由，否则默认路由指向 TUN 后会自己回环
+pin_socks5_host_route() {
+    _sid="$(selected_id)"
+    _host="$(exit_field "$_sid" host)"
+    [ -n "$_host" ] || return 1
+    wan_snapshot || return 1
+    _via="$(sed -n 's/^WAN_VIA=//p' "$WAN_SAVED" 2>/dev/null | head -1)"
+    _dev="$(sed -n 's/^WAN_DEV=//p' "$WAN_SAVED" 2>/dev/null | head -1)"
+    [ -n "$_dev" ] || return 1
+    if [ -n "$_via" ]; then
+        "$IP" route replace "$_host/32" via "$_via" dev "$_dev" 2>/dev/null || true
+    else
+        "$IP" route replace "$_host/32" dev "$_dev" 2>/dev/null || true
+    fi
+    return 0
+}
+
+# 数据面：mihomo（LAN → TUN → socks5）
+tick_socks5() {
+    _sid="$(selected_id)"
+    _tun="$(tun_iface)"
+    # 与 OpenClash 等其它 mihomo 实例互斥（同抢 TUN/默认路由，一起跑会时通时断）
+    if other_mihomo_running; then
+        route_block
+        state_write error "conflict:openclash"
+        return 0
+    fi
+    pin_socks5_host_route || true
+    if ! mihomo_running || ! tun_ready; then
+        if ! mihomo_start "$_sid"; then
+            route_block
+            state_write error "missing_dependency:mihomo"
+            return 0
+        fi
+    fi
+    # TUN 就绪后用隧道做健康检查，失败则断网（不回落直连）
+    if tunnel_healthy "$_tun"; then
+        state_write up ""
+        route_tunnel "$_tun"
+        return 0
+    fi
+    route_block
+    state_write connecting ""
+    return 0
+}
+
 tick() {
     if ! enabled; then
         state_write down ""
+        mihomo_stop
         route_direct
         [ -x "$CONNECTOR" ] && "$CONNECTOR" down >/dev/null 2>&1 || true
         return 0
     fi
+
+    # 有出口配置时以 socks5 数据面为主；没有才回落到 L2TP 连接器
+    if has_exit_selection; then
+        tick_socks5
+        return 0
+    fi
+    mihomo_stop
 
     # enabled：先看隧道是否已经好了
     if _if="$(tunnel_iface)" && tunnel_healthy "$_if"; then
@@ -210,6 +389,8 @@ emit_status() {
     _err="$(state_get ERROR)"
     _mode="$(cfg UPLINK_CONNECTOR l2tp)"
     _if="$(tunnel_iface 2>/dev/null || true)"
+    # socks5 数据面：对外暴露的 iface 是 TUN 设备
+    mihomo_running && tun_ready && _if="$(tun_iface)"
     printf '{"ok":1,"enabled":%s,"state":"%s","mode":"%s","since":%s,"iface":"%s","error":"%s","exit":%s}\n' \
         "$_en" "$_st" "$(json_esc "$_mode")" "$_since" "$(json_esc "${_if:-}")" "$(json_esc "$_err")" \
         "$(emit_exit_obj)"
@@ -227,6 +408,7 @@ case "${1:-}" in
     disable)
         mkdir -p "$CFG_DIR" 2>/dev/null || true
         printf '0\n' > "$ENABLED_FILE" 2>/dev/null
+        mihomo_stop
         [ -x "$CONNECTOR" ] && "$CONNECTOR" down >/dev/null 2>&1 || true
         state_write down ""
         route_direct
@@ -262,17 +444,22 @@ case "${1:-}" in
         [ "$_found" = "1" ] || { printf '{"ok":0,"error":"unknown_exit"}\n'; exit 0; }
         mkdir -p "$CFG_DIR" 2>/dev/null || true
         printf '%s\n' "$_want" > "$SELECTED_FILE" 2>/dev/null
-        # 已开启时立刻按新出口重建链路（数据面就绪后这里会真正切换）
-        enabled && tick
+        # 已开启时立刻按新出口重建链路（换配置 + 重启 mihomo）
+        if enabled; then
+            mihomo_stop
+            tick
+        fi
         printf '{"ok":1,"accepted":true,"current":%s}\n' "$(emit_exit_obj)" ;;
     diag)
-        printf '{"ok":1,"enabled":%s,"state":"%s","error":"%s","tunnel_iface":"%s","connector":"%s","config_present":%s}\n' \
+        printf '{"ok":1,"enabled":%s,"state":"%s","error":"%s","tunnel_iface":"%s","connector":"%s","config_present":%s,"mihomo_running":%s,"mihomo_cfg":%s}\n' \
             "$(enabled && echo 1 || echo 0)" \
             "$(state_get STATE)" \
             "$(json_esc "$(state_get ERROR)")" \
-            "$(json_esc "$(tunnel_iface 2>/dev/null || true)")" \
+            "$(json_esc "$(mihomo_running && tun_ready && tun_iface || tunnel_iface 2>/dev/null || true)")" \
             "$(json_esc "$(cfg UPLINK_CONNECTOR l2tp)")" \
-            "$([ -r "$CONFIG_FILE" ] && echo true || echo false)" ;;
+            "$([ -r "$CONFIG_FILE" ] && echo true || echo false)" \
+            "$(mihomo_running && echo true || echo false)" \
+            "$([ -r "$MIHOMO_CFG" ] && echo true || echo false)" ;;
     supervise) supervise ;;
     *)
         printf '{"ok":0,"error":"invalid_action"}\n'; exit 1 ;;
