@@ -1117,7 +1117,7 @@ def _ensure_cfgpull_setup(
         sftp_put_bytes(
             sftp,
             Path(base_whitelist_file).read_bytes(),
-            "/etc/f50pro/uplink/mihomo/ruleset/f50-oversea.yaml",
+            "/etc/f50pro/uplink/mihomo/ruleset/uplink-allow.yaml",
             mode=0o644,
         )
         res["base_whitelist"] = Path(base_whitelist_file).name

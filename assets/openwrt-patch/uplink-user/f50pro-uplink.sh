@@ -274,8 +274,10 @@ write_mihomo_config() {   # 白名单分流配置（mode: rule，默认直连）
     _ov="$(overseas_name)"
     _dom_dns="$(cfg UPLINK_DNS_DOMESTIC '223.5.5.5,119.29.29.29')"
     _over_dns="$(cfg UPLINK_DNS_OVERSEAS 'https://1.1.1.1/dns-query')"
-    _provider="$MIHOMO_DIR/ruleset/f50-oversea.yaml"
-    _deny="$MIHOMO_DIR/ruleset/f50-deny.yaml"
+    # provider 名是平台契约（uplink-allow / uplink-deny），不带型号前缀；
+    # 设备只按 role 决定挂哪张表，名字怎么来由服务端定。
+    _provider="$MIHOMO_DIR/ruleset/uplink-allow.yaml"
+    _deny="$MIHOMO_DIR/ruleset/uplink-deny.yaml"
     mkdir -p "$MIHOMO_DIR" 2>/dev/null || return 1
     _tmp="$MIHOMO_CFG.tmp"
     {
@@ -340,21 +342,21 @@ write_mihomo_config() {   # 白名单分流配置（mode: rule，默认直连）
             printf 'rule-providers:\n'
             # deny 在前：命中即不走专线（回直连），不是 REJECT
             [ -f "$_deny" ] && {
-                printf '  f50-deny:\n'
+                printf '  uplink-deny:\n'
                 printf '    type: file\n'
                 printf '    behavior: domain\n'
                 printf '    path: %s\n' "$(yaml_quote "$_deny")"
             }
             [ -f "$_provider" ] && {
-                printf '  f50-oversea:\n'
+                printf '  uplink-allow:\n'
                 printf '    type: file\n'
                 printf '    behavior: domain\n'
                 printf '    path: %s\n' "$(yaml_quote "$_provider")"
             }
         fi
         printf 'rules:\n'
-        [ -f "$_deny" ] && printf '  - RULE-SET,f50-deny,wan\n'
-        [ -f "$_provider" ] && printf '  - RULE-SET,f50-oversea,%s\n' "$_ov"
+        [ -f "$_deny" ] && printf '  - RULE-SET,uplink-deny,wan\n'
+        [ -f "$_provider" ] && printf '  - RULE-SET,uplink-allow,%s\n' "$_ov"
         geodata_ready && printf '  - GEOSITE,geolocation-!cn,%s\n' "$_ov"
         printf '  - GEOIP,!CN,%s,no-resolve\n' "$_ov"
         printf '  - MATCH,wan\n'

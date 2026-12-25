@@ -1,4 +1,5 @@
-# f50-oversea.base.yaml — 基线海外白名单（刷机时落盘；后续由 admin 下发覆盖）
+# uplink-allow.base.yaml — 基线放行清单（role=allow：允许走专线）
+# 刷机时落盘兜底；后续由 admin 按客户下发 uplink-allow 资产覆盖。
 #
 # 用法：mihomo rule-provider（behavior: domain，payload 格式）
 # 规则命中顺序见 PLAN-access-rules.md §11：RULE-SET → GEOSITE,geolocation-!cn → GEOIP,!CN → MATCH,DIRECT

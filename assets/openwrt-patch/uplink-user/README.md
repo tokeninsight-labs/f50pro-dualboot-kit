@@ -124,16 +124,19 @@ f50pro-cfgpull.sh render f.json  # 只渲染本地 payload（排障）
 
 ```yaml
 rules:
-  - RULE-SET,f50-deny,wan            # ① 例外：不许走专线 → 回直连
-  - RULE-SET,f50-oversea,<exit>      # ② 长尾补充：允许走专线
+  - RULE-SET,uplink-deny,wan         # ① 例外：不许走专线 → 回直连
+  - RULE-SET,uplink-allow,<exit>     # ② 长尾补充：允许走专线
   - GEOSITE,geolocation-!cn,<exit>   # ③ 基线：绝大多数海外站（无 GeoSite.dat 时跳过本行）
   - GEOIP,!CN,<exit>,no-resolve      # ④ IP 兜底：游戏/App 直连 IP
   - MATCH,wan                        # ⑤ 其余直连（国内）
 ```
 
 - `<exit>`：选了 socks5 出口是 `exit`，否则是 `l2tp`（见 `overseas_name`）。
-- `f50-deny` / `f50-oversea` 是 **file 型 rule-provider**，由 cfgpull 从管理端资产写入；
-  文件不存在则对应 provider 与规则都不输出（老设备行为不变）。
+- `uplink-deny` / `uplink-allow` 是 **file 型 rule-provider**，由 cfgpull 从管理端资产写入；
+  文件名由资产的 `role` 决定（`allow` → `uplink-allow.yaml`，`deny` → `uplink-deny.yaml`），
+  **设备不靠资产名猜用途**；文件不存在则对应 provider 与规则都不输出（老设备行为不变）。
+- 目录里只认 `uplink-allow.yaml` / `uplink-deny.yaml`；旧名（`f50-oversea` / `f50-deny`）已废弃。
+- `engine` 不是 `mihomo` 的资产会被跳过（未来同平台可能有 sing-box 等引擎）。
 - 热重载走 mihomo 的 `external-controller`（`127.0.0.1:9091`，secret 在
   `/etc/f50pro/uplink/mihomo/.api.secret`，0600）；不可用时 `reload-assets` 自动退化为重启。
 

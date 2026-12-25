@@ -160,7 +160,7 @@ render_payload() {   # render_payload <payload.json>
     printf '{"exits":[%s],"selected":"%s"}\n' "$_body" "$(json_esc "$_selected")" > "$_stage/exits.json"
 
     # 说明：payload.rules{dns_block,ip_block} 已废弃（无消费者）。访问规则走 assets[]
-    # 的 f50-oversea（allow）/ f50-deny（deny），由 sync_assets 落成 rule-provider。
+    # 的 role=allow（uplink-allow）/ role=deny（uplink-deny），由 sync_assets 落成 rule-provider。
 
     # ---- 首次默认开关：只在 enabled 文件不存在时写 ----
     if [ ! -e "$CFG_DIR/enabled" ]; then
@@ -210,10 +210,17 @@ av_put() {   # av_put <name> <rev> <sha256>
     mv -f "$_avt" "$AV_FILE"
 }
 
-asset_target() {   # asset_target <kind> <name> → 设备侧落点
+asset_target() {   # asset_target <kind> <role> <name> → 设备侧落点
     case "$1" in
-        rule-provider) printf '%s/ruleset/%s.yaml' "$MIHOMO_DIR" "$2" ;;
-        geodata)       printf '%s/%s' "$MIHOMO_DIR" "$2" ;;
+        rule-provider)
+            # 落点由 role 决定（设备只认 role，不靠资产名猜）
+            case "$2" in
+                allow) printf '%s/ruleset/uplink-allow.yaml' "$MIHOMO_DIR" ;;
+                deny)  printf '%s/ruleset/uplink-deny.yaml' "$MIHOMO_DIR" ;;
+                *) return 1 ;;
+            esac
+            ;;
+        geodata) printf '%s/%s' "$MIHOMO_DIR" "$3" ;;
         *) return 1 ;;
     esac
 }
@@ -235,10 +242,18 @@ sync_assets() {
         case "$_name" in ''|*[!A-Za-z0-9._-]*) log "asset_name_invalid"; continue ;; esac
         _jfa() { jsonfilter -i "$_ap" -e "@.assets[@.name='$_name'].$1" 2>/dev/null | head -1; }
         _kind="$(_jfa kind)"
+        _role="$(_jfa role)"
+        _engine="$(_jfa engine)"
         _rev="$(_jfa rev)"
         _sha="$(_jfa sha256)"
         _apath="$(_jfa path)"
-        _target="$(asset_target "$_kind" "$_name")" || { log "asset_kind_unsupported:$_name"; continue; }
+        # 引擎不认识的资产直接跳过（未来同一平台可能有 sing-box 等其它引擎）
+        case "$_engine" in
+            ""|mihomo) : ;;
+            *) log "asset_engine_skip:$_name:$_engine"; continue ;;
+        esac
+        _target="$(asset_target "$_kind" "$_role" "$_name")" \
+            || { log "asset_unsupported:$_name:kind=$_kind:role=${_role:-missing}"; continue; }
         [ -n "$_apath" ] || { log "asset_path_missing:$_name"; continue; }
 
         # 版本一致且文件在 → 跳过（15 分钟一次的常态路径）
@@ -270,7 +285,7 @@ $_apath")"
         chmod 644 "$_target" 2>/dev/null || true
         av_put "$_name" "${_rev:-0}" "$_got"
         ASSETS_CHANGED=1
-        log "asset_updated:$_name:rev=${_rev:-?}:kind=$_kind"
+        log "asset_updated:$_name:rev=${_rev:-?}:kind=$_kind:role=${_role:-none}"
     done
     rm -rf "$_stage"
     return 0

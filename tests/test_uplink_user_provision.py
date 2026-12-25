@@ -298,7 +298,7 @@ def test_cfgpull_setup_seeds_geodata_and_whitelist(monkeypatch: pytest.MonkeyPat
     gd = tmp_path / "geodata"; gd.mkdir()
     (gd / "GeoSite.dat").write_bytes(b"GEO")
     (gd / "Country.mmdb").write_bytes(b"MMDB")
-    wl = tmp_path / "f50-oversea.yaml"; wl.write_text("payload:\n  - '+.google.com'\n", encoding="utf-8")
+    wl = tmp_path / "uplink-allow.yaml"; wl.write_text("payload:\n  - '+.google.com'\n", encoding="utf-8")
     keyf = tmp_path / "k"; keyf.write_text("b" * 64, encoding="utf-8")
     res = po._ensure_cfgpull_setup(
         object(), object(), device_code="X", cfg_url="https://a", device_key_file=keyf,
@@ -306,5 +306,5 @@ def test_cfgpull_setup_seeds_geodata_and_whitelist(monkeypatch: pytest.MonkeyPat
     )
     assert res["geodata"] == ["GeoSite.dat", "Country.mmdb"]
     assert puts["/etc/f50pro/uplink/mihomo/GeoSite.dat"] == b"GEO"
-    assert "/etc/f50pro/uplink/mihomo/ruleset/f50-oversea.yaml" in puts
+    assert "/etc/f50pro/uplink/mihomo/ruleset/uplink-allow.yaml" in puts
     assert '"source": "provision-base"' in puts["/etc/f50pro/uplink/versions.json"].decode()

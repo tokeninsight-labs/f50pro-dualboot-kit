@@ -227,15 +227,15 @@ def test_deny_rule_precedes_oversea_rule(sandbox: dict[str, Path]) -> None:
     _write_exits(sandbox, None)
     ruleset = sandbox["cfg"] / "mihomo" / "ruleset"
     ruleset.mkdir(parents=True, exist_ok=True)
-    (ruleset / "f50-deny.yaml").write_text("payload:\n  - '+.bad.example'\n")
-    (ruleset / "f50-oversea.yaml").write_text("payload:\n  - '+.google.com'\n")
+    (ruleset / "uplink-deny.yaml").write_text("payload:\n  - '+.bad.example'\n")
+    (ruleset / "uplink-allow.yaml").write_text("payload:\n  - '+.google.com'\n")
     (sandbox["cfg"] / "enabled").write_text("1\n")
     _run_dataplane(sandbox, ["reload"])
     cfg = (sandbox["cfg"] / "mihomo" / "config.yaml").read_text()
-    assert "  f50-deny:\n" in cfg and "  f50-oversea:\n" in cfg
-    assert "  - RULE-SET,f50-deny,wan\n" in cfg
-    deny_at = cfg.index("- RULE-SET,f50-deny,wan")
-    allow_at = cfg.index("- RULE-SET,f50-oversea,")
+    assert "  uplink-deny:\n" in cfg and "  uplink-allow:\n" in cfg
+    assert "  - RULE-SET,uplink-deny,wan\n" in cfg
+    deny_at = cfg.index("- RULE-SET,uplink-deny,wan")
+    allow_at = cfg.index("- RULE-SET,uplink-allow,")
     assert deny_at < allow_at, "deny 必须排在 oversea 前面"
     assert "REJECT" not in cfg, "deny 的语义是回直连，不是 REJECT"
     # 控制口只监听回环 + secret 落盘 0600（供热重载）
@@ -246,17 +246,17 @@ def test_deny_rule_precedes_oversea_rule(sandbox: dict[str, Path]) -> None:
 
 
 def test_no_deny_provider_is_backward_compatible(sandbox: dict[str, Path]) -> None:
-    """老设备没有 f50-deny.yaml：不写该 provider、不写该规则，行为与之前一致。"""
+    """老设备没有 uplink-deny.yaml：不写该 provider、不写该规则，行为与之前一致。"""
     _add_mihomo_stub(sandbox)
     _write_exits(sandbox, None)
     ruleset = sandbox["cfg"] / "mihomo" / "ruleset"
     ruleset.mkdir(parents=True, exist_ok=True)
-    (ruleset / "f50-oversea.yaml").write_text("payload:\n  - '+.google.com'\n")
+    (ruleset / "uplink-allow.yaml").write_text("payload:\n  - '+.google.com'\n")
     (sandbox["cfg"] / "enabled").write_text("1\n")
     _run_dataplane(sandbox, ["reload"])
     cfg = (sandbox["cfg"] / "mihomo" / "config.yaml").read_text()
-    assert "f50-deny" not in cfg
-    assert "- RULE-SET,f50-oversea," in cfg
+    assert "uplink-deny" not in cfg
+    assert "- RULE-SET,uplink-allow," in cfg
 
 
 def test_reload_assets_falls_back_to_restart(sandbox: dict[str, Path]) -> None:
@@ -689,10 +689,11 @@ def test_cfgpull_syncs_assets_and_skips_unchanged(tmp_path: Path) -> None:
 
     raw_v1 = b"payload:\n  - '+.bad.example'\n"
     sha_v1 = hashlib.sha256(raw_v1).hexdigest()
-    assets = {"f50-deny": (3, raw_v1)}
+    assets = {"uplink-deny": (3, raw_v1)}
     payload = _asset_payload([{
-        "name": "f50-deny", "kind": "rule-provider", "rev": 3, "sha256": sha_v1,
-        "size_gz": 0, "size_raw": len(raw_v1), "path": "/assets/f50-deny.gz",
+        "name": "uplink-deny", "kind": "rule-provider", "role": "deny", "engine": "mihomo",
+        "rev": 3, "sha256": sha_v1,
+        "size_gz": 0, "size_raw": len(raw_v1), "path": "/assets/uplink-deny.gz",
     }])
     base, hits = _serve_assets(payload, assets)
 
@@ -705,11 +706,12 @@ def test_cfgpull_syncs_assets_and_skips_unchanged(tmp_path: Path) -> None:
 
     r = _run_cfgpull(sandbox, "fetch")
     assert r.returncode == 0, r.stderr
-    target = sandbox["cfg"] / "mihomo" / "ruleset" / "f50-deny.yaml"
+    # role=deny → 落点固定为 uplink-deny.yaml（与资产名无关）
+    target = sandbox["cfg"] / "mihomo" / "ruleset" / "uplink-deny.yaml"
     assert target.read_text() == raw_v1.decode()
-    assert (sandbox["cfg"] / "assets.versions").read_text().split() == ["f50-deny", "3", sha_v1]
+    assert (sandbox["cfg"] / "assets.versions").read_text().split() == ["uplink-deny", "3", sha_v1]
     downloads = [h for h in hits if h.endswith(".gz")]
-    assert downloads == ["/assets/f50-deny.gz"], hits
+    assert downloads == ["/assets/uplink-deny.gz"], hits
 
     # 第二轮：本地 rev/sha 与 payload 一致 → 不再下载
     hits.clear()
@@ -720,13 +722,13 @@ def test_cfgpull_syncs_assets_and_skips_unchanged(tmp_path: Path) -> None:
     # 第三轮：发布新 rev → 下载、内容替换、旧内容留 .prev
     raw_v2 = b"payload:\n  - '+.worse.example'\n"
     sha_v2 = hashlib.sha256(raw_v2).hexdigest()
-    assets["f50-deny"] = (4, raw_v2)
+    assets["uplink-deny"] = (4, raw_v2)
     payload["assets"][0].update(rev=4, sha256=sha_v2)
     hits.clear()
     r = _run_cfgpull(sandbox, "fetch")
     assert r.returncode == 0, r.stderr
     assert target.read_text() == raw_v2.decode()
-    assert (target.parent / "f50-deny.yaml.prev").read_text() == raw_v1.decode()
+    assert (target.parent / "uplink-deny.yaml.prev").read_text() == raw_v1.decode()
     assert (sandbox["cfg"] / "assets.versions").read_text().split()[1] == "4"
 
 
@@ -734,10 +736,10 @@ def test_cfgpull_rejects_sha_mismatch(tmp_path: Path) -> None:
     """解压后 sha256 对不上 → 不落盘、不推进版本（下一轮重试）。"""
     raw = b"payload:\n  - '+.bad.example'\n"
     payload = _asset_payload([{
-        "name": "f50-deny", "kind": "rule-provider", "rev": 3, "sha256": "deadbeef",
-        "size_gz": 0, "size_raw": len(raw), "path": "/assets/f50-deny.gz",
+        "name": "uplink-deny", "kind": "rule-provider", "role": "deny", "rev": 3,
+        "sha256": "deadbeef", "size_gz": 0, "size_raw": len(raw), "path": "/assets/uplink-deny.gz",
     }])
-    base, _ = _serve_assets(payload, {"f50-deny": (3, raw)})
+    base, _ = _serve_assets(payload, {"uplink-deny": (3, raw)})
     sandbox = _cfgpull_sandbox(tmp_path, payload)
     (sandbox["cfg"] / "cfgpull.conf").write_text(
         f"CFGPULL_URL={base}\nCFGPULL_DEVICE_ID=dev1\nCFGPULL_ALLOW_UNSIGNED=1\n"
@@ -745,7 +747,7 @@ def test_cfgpull_rejects_sha_mismatch(tmp_path: Path) -> None:
     (sandbox["cfg"] / "device.key").write_text("00" * 32 + "\n")
     r = _run_cfgpull(sandbox, "fetch")
     assert r.returncode == 0, r.stderr
-    assert not (sandbox["cfg"] / "mihomo" / "ruleset" / "f50-deny.yaml").exists()
+    assert not (sandbox["cfg"] / "mihomo" / "ruleset" / "uplink-deny.yaml").exists()
     assert not (sandbox["cfg"] / "assets.versions").exists()
 
 
@@ -867,7 +869,7 @@ def test_report_sends_status_without_credentials(tmp_path: Path) -> None:
     (cfg / "exits.json").write_text(json.dumps({"exits": CFGPULL_PAYLOAD["exits"], "selected": "jp-02"}))
     (cfg / "selected_exit").write_text("hk-01\n")
     (cfg / "assets.versions").write_text(
-        "f50-deny 3 " + "b" * 64 + "\nf50-oversea 4 " + "c" * 64 + "\n")
+        "uplink-deny 3 " + "b" * 64 + "\nuplink-allow 4 " + "c" * 64 + "\n")
 
     uplink = sandbox["bin"] / "uplink-stub"
     uplink.write_text(
@@ -949,7 +951,7 @@ def _render_config_for_test(sandbox: dict[str, Path], *, exits: dict | None = EX
     if provider:
         ruleset = sandbox["cfg"] / "mihomo" / "ruleset"
         ruleset.mkdir(parents=True, exist_ok=True)
-        (ruleset / "f50-oversea.yaml").write_text("payload:\n  - '+.example.com'\n", encoding="utf-8")
+        (ruleset / "uplink-allow.yaml").write_text("payload:\n  - '+.example.com'\n", encoding="utf-8")
     if geodata:
         (sandbox["cfg"] / "mihomo").mkdir(parents=True, exist_ok=True)
         for n in ("GeoSite.dat", "Country.mmdb"):
@@ -999,5 +1001,24 @@ def test_split_config_uses_rule_set_only_when_provider_exists(sandbox: dict[str,
     with_provider = _render_config_for_test(
         {"bin": sandbox["bin"], "cfg": sandbox["cfg"], "state": sandbox["state"], "tmp": sandbox["tmp"]},
         provider=True)
-    assert "RULE-SET,f50-oversea,exit" in with_provider
+    assert "RULE-SET,uplink-allow,exit" in with_provider
     assert "rule-providers" in with_provider
+
+
+def test_asset_engine_other_is_skipped(tmp_path: Path) -> None:
+    """engine 不认识（如 sing-box）的资产不落盘——同平台未来可能有别的引擎。"""
+    raw = b"payload:\n  - '+.bad.example'\n"
+    import hashlib
+    payload = _asset_payload([{
+        "name": "uplink-deny", "kind": "rule-provider", "role": "deny", "engine": "sing-box",
+        "rev": 1, "sha256": hashlib.sha256(raw).hexdigest(), "size_gz": 0,
+        "size_raw": len(raw), "path": "/assets/uplink-deny.gz",
+    }])
+    base, _ = _serve_assets(payload, {"uplink-deny": (1, raw)})
+    sandbox = _cfgpull_sandbox(tmp_path, payload)
+    (sandbox["cfg"] / "cfgpull.conf").write_text(
+        f"CFGPULL_URL={base}\nCFGPULL_DEVICE_ID=dev1\nCFGPULL_ALLOW_UNSIGNED=1\n")
+    (sandbox["cfg"] / "device.key").write_text("00" * 32 + "\n")
+    r = _run_cfgpull(sandbox, "fetch")
+    assert r.returncode == 0, r.stderr
+    assert not (sandbox["cfg"] / "mihomo" / "ruleset" / "uplink-deny.yaml").exists()
