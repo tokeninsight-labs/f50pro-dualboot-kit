@@ -191,28 +191,34 @@ def test_state_disabled_restores_direct_route(sandbox: dict[str, Path]) -> None:
     assert "route replace default via 10.0.0.1 dev wwan0" in log
 
 
-def test_state_enabled_without_config_blocks_network(sandbox: dict[str, Path]) -> None:
+def test_enabled_without_any_exit_still_serves_domestic(sandbox: dict[str, Path]) -> None:
+    """白名单分流后：没有任何出口也要起 TUN（国内走直连、海外失败），不再整机 blackhole。"""
+    _add_mihomo_stub(sandbox)
+    _write_exits(sandbox, None)
     (sandbox["cfg"] / "enabled").write_text("1\n")
     (sandbox["cfg"] / "config.env").write_text("UPLINK_L2TP_SERVER=\n")
-    _run_uplink(sandbox, ["reload"])
-    state = _run_uplink(sandbox, ["status"])
-    assert state["enabled"] == 1
-    assert state["state"] == "error"
-    assert state["error"] == "not_configured"
+    _run_dataplane(sandbox, ["reload"])
+    state = _run_dataplane(sandbox, ["status"])
+    assert state["enabled"] == 1 and state["state"] == "up"
     log = (sandbox["tmp"] / "ip.log").read_text()
-    assert "route replace default blackhole" in log, "未就绪时必须断网（kill-switch）"
-    assert "via 10.0.0.1" not in log.split("blackhole")[-1], "不得回落直连"
+    assert "route replace default dev f50tun0" in log
+    assert "blackhole" not in log, "不应再使用整机 blackhole"
 
 
-def test_state_enabled_and_tunnel_healthy_goes_up(sandbox: dict[str, Path]) -> None:
+def test_tunnel_up_routes_through_tun_for_split(sandbox: dict[str, Path]) -> None:
+    """L2TP 起来后入口仍是 TUN（分流在 mihomo 内部做），不是把默认路由直接指 ppp0。"""
+    _add_mihomo_stub(sandbox)
+    _write_exits(sandbox, None)
     (sandbox["cfg"] / "enabled").write_text("1\n")
     (sandbox["cfg"] / "config.env").write_text("UPLINK_L2TP_SERVER=1.2.3.4\n")
-    _run_uplink(sandbox, ["reload"], tunnel_up=True, ping_ok=True)
-    state = _run_uplink(sandbox, ["status"], tunnel_up=True, ping_ok=True)
+    _run_dataplane(sandbox, ["reload"], stub_tun=True)
+    state = _run_dataplane(sandbox, ["status"], stub_tun=True)
     assert state["enabled"] == 1 and state["state"] == "up"
-    assert state["iface"] == "ppp0"
+    assert state["iface"] == "f50tun0"
+    # 沙箱里没有真实连接器 → error 会带 missing_connector（表示海外不可用）；关键是国内路径仍在
+    assert state["error"] in ("", "missing_connector")
     log = (sandbox["tmp"] / "ip.log").read_text()
-    assert "route replace default dev ppp0" in log
+    assert "route replace default dev f50tun0" in log
 
 
 def test_enable_disable_writes_flag(sandbox: dict[str, Path]) -> None:
@@ -446,8 +452,8 @@ def test_without_exit_selection_falls_back_to_connector_path(sandbox: dict[str, 
     (sandbox["cfg"] / "config.env").write_text("UPLINK_L2TP_SERVER=\n")
     _run_dataplane(sandbox, ["reload"])
     st = _run_dataplane(sandbox, ["status"])
-    assert st["state"] == "error" and st["error"] == "not_configured"
-    assert not (sandbox["cfg"] / "mihomo" / "config.yaml").exists()
+    assert st["state"] == "up", "分流后即使没有出口，国内也应可用"
+    assert (sandbox["cfg"] / "mihomo" / "config.yaml").exists(), "应生成分流配置（MATCH,l2tp）"
 
 
 def test_conflicting_mihomo_instance_blocks_and_reports(sandbox: dict[str, Path]) -> None:
@@ -474,7 +480,9 @@ def test_conflicting_mihomo_instance_blocks_and_reports(sandbox: dict[str, Path]
     st = json.loads(subprocess.run(["sh", str(UPLINK_SH), "status"], capture_output=True,
                                    text=True, env=env).stdout)
     assert st["state"] == "error" and st["error"] == "conflict:openclash"
-    assert "route replace default blackhole" in (sandbox["tmp"] / "ip.log").read_text()
+    log = (sandbox["tmp"] / "ip.log").read_text()
+    assert "route replace default via 10.0.0.1 dev wwan0" in log, "冲突时应恢复直连（不是 blackhole）"
+    assert "blackhole" not in log
     assert not (sandbox["cfg"] / "mihomo" / "config.yaml").exists(), "冲突时不得启动自己的数据面"
 
 
@@ -762,3 +770,64 @@ def test_report_without_config_is_noop(tmp_path: Path) -> None:
     r = subprocess.run(["sh", str(REPORT_SH), "once"], capture_output=True, text=True, env=env)
     assert r.returncode == 0
     assert not (tmp_path / "called").exists()
+
+
+# ---------------------------------------------------------------- 7) 白名单分流配置
+def _render_config_for_test(sandbox: dict[str, Path], *, exits: dict | None = EXITS_DOC,
+                            provider: bool = False, geodata: bool = False) -> str:
+    _add_mihomo_stub(sandbox)
+    _write_exits(sandbox, exits)
+    if provider:
+        ruleset = sandbox["cfg"] / "mihomo" / "ruleset"
+        ruleset.mkdir(parents=True, exist_ok=True)
+        (ruleset / "f50-oversea.yaml").write_text("payload:\n  - '+.example.com'\n", encoding="utf-8")
+    if geodata:
+        (sandbox["cfg"] / "mihomo").mkdir(parents=True, exist_ok=True)
+        for n in ("GeoSite.dat", "Country.mmdb"):
+            (sandbox["cfg"] / "mihomo" / n).write_bytes(b"x")
+    (sandbox["cfg"] / "enabled").write_text("1\n")
+    _run_dataplane(sandbox, ["reload"])
+    return (sandbox["cfg"] / "mihomo" / "config.yaml").read_text(encoding="utf-8")
+
+
+def test_split_config_is_whitelist_mode_with_direct_default(sandbox: dict[str, Path]) -> None:
+    cfg = _render_config_for_test(sandbox, geodata=True)
+    assert "mode: rule" in cfg, "必须是规则模式（不是 global 全量代理）"
+    assert "MATCH,DIRECT" in cfg, "默认直连（白名单模式）"
+    assert "GEOSITE,geolocation-!cn,exit" in cfg
+    assert "GEOIP,!CN,exit,no-resolve" in cfg
+
+
+def test_split_config_binds_wan_and_l2tp_interfaces(sandbox: dict[str, Path]) -> None:
+    cfg = _render_config_for_test(sandbox)
+    assert "name: wan" in cfg and "type: direct" in cfg
+    assert "interface-name: 'wwan0'" in cfg, "国内直连必须绑 WAN 接口（沙箱里默认路由是 wwan0）"
+    assert "name: l2tp" in cfg and "interface-name: 'ppp0'" in cfg
+
+
+def test_split_config_without_geodata_falls_back_to_geoip(sandbox: dict[str, Path]) -> None:
+    """没有 GeoSite.dat 时不得写入 GEOSITE 规则（否则 mihomo 启动失败），仍有 GEOIP 兜底。"""
+    cfg = _render_config_for_test(sandbox, geodata=False)
+    assert "GEOSITE," not in cfg
+    assert "GEOIP,!CN,exit,no-resolve" in cfg
+
+
+def test_split_config_dns_policy_is_bidirectional(sandbox: dict[str, Path]) -> None:
+    cfg = _render_config_for_test(sandbox)
+    assert "listen: 127.0.0.1:1053" in cfg
+    assert "'geosite:cn'" in cfg and "223.5.5.5" in cfg
+    assert "'geosite:geolocation-!cn'" in cfg
+    assert "dns-query#exit" in cfg, "海外域名必须经出口解析（防污染）"
+    assert "enhanced-mode: normal" in cfg, "不使用 fake-ip"
+
+
+def test_split_config_uses_rule_set_only_when_provider_exists(sandbox: dict[str, Path]) -> None:
+    plain = _render_config_for_test(dict(sandbox))
+    assert "RULE-SET" not in plain and "rule-providers" not in plain
+    shutil.rmtree(sandbox["cfg"] / "mihomo", ignore_errors=True)
+    (sandbox["cfg"] / "enabled").write_text("1\n")
+    with_provider = _render_config_for_test(
+        {"bin": sandbox["bin"], "cfg": sandbox["cfg"], "state": sandbox["state"], "tmp": sandbox["tmp"]},
+        provider=True)
+    assert "RULE-SET,f50-oversea,exit" in with_provider
+    assert "rule-providers" in with_provider
