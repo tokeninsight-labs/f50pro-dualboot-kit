@@ -773,8 +773,9 @@ def test_cfgpull_render_writes_config_exits_and_rules(tmp_path: Path) -> None:
     }
     assert exits["selected"] == "jp-02"
 
-    assert (sandbox["cfg"] / "rules.dns").read_text().split() == ["ads.example.com", "tracker.example.net"]
-    assert (sandbox["cfg"] / "rules.ip").read_text().split() == ["203.0.113.0/24"]
+    # payload.rules.* 已废弃：既不落盘也不报错（老服务端仍下发时保持兼容）
+    assert not (sandbox["cfg"] / "rules.dns").exists()
+    assert not (sandbox["cfg"] / "rules.ip").exists()
 
     # 用户开关与已选出口绝不被覆盖
     assert (sandbox["cfg"] / "enabled").read_text().strip() == "0"
@@ -865,8 +866,8 @@ def test_report_sends_status_without_credentials(tmp_path: Path) -> None:
     (cfg / ".config.sha256").write_text("a" * 64 + "\n")
     (cfg / "exits.json").write_text(json.dumps({"exits": CFGPULL_PAYLOAD["exits"], "selected": "jp-02"}))
     (cfg / "selected_exit").write_text("hk-01\n")
-    (cfg / "rules.dns").write_text("ads.example.com\ntracker.example.net\n")
-    (cfg / "rules.ip").write_text("203.0.113.0/24\n")
+    (cfg / "assets.versions").write_text(
+        "f50-deny 3 " + "b" * 64 + "\nf50-oversea 4 " + "c" * 64 + "\n")
 
     uplink = sandbox["bin"] / "uplink-stub"
     uplink.write_text(
@@ -908,7 +909,8 @@ def test_report_sends_status_without_credentials(tmp_path: Path) -> None:
     assert body["enabled"] is True and body["feature_allowed"] is True
     assert body["selected_exit_id"] == "hk-01"
     assert body["exit_count"] == 2
-    assert body["rules_dns_count"] == 2 and body["rules_ip_count"] == 1
+    assert body["asset_count"] == 2
+    assert "rules_dns_count" not in body and "rules_ip_count" not in body
     assert body["client_version"] == "9.9.9"
     assert len(body["config_sha256"]) == 64
 

@@ -113,7 +113,7 @@ f50pro-cfgpull.sh render f.json  # 只渲染本地 payload（排障）
 
 - 请求签名覆盖 `设备号\n时间戳\n路径`；用 `openssl` 计算，每台设备独立密钥。
 - 响应用 `usign -V` 验签；失败或缺少公钥时**默认拒绝写入**（调试可 `CFGPULL_ALLOW_UNSIGNED=1`）。
-- 渲染是原子的（staging → mv），只写 `config.env` / `exits.json` / `rules.dns` / `rules.ip`；
+- 渲染是原子的（staging → mv），只写 `config.env` / `exits.json`（访问规则走下面的资产，不再落成 `rules.dns`）；
   **永不覆盖** `enabled` 与 `selected_exit`。
 - `feature_allowed=0` 时状态机按直连处理（不建链、不启用 socks5），但配置文件保留。
 

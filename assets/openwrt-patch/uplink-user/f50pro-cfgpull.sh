@@ -4,7 +4,7 @@
 # 职责只有三件：
 #   1) 用每台设备自己的 device.key 计算 HMAC，向管理端拉取 uplink.json + .sig
 #   2) 用 usign 公钥验签（默认失败即拒绝写入）
-#   3) 把 payload 渲染成设备侧文件：config.env / exits.json / rules.dns / rules.ip
+#   3) 把 payload 渲染成设备侧文件：config.env / exits.json（访问规则不再走这里，见 assets[]）
 #   4) 按 payload.assets[] 做**版本检查**，只下载 rev/sha256 变了的资产（rule-provider / geodata），
 #      校验解压后的 sha256，原子替换（留 .prev），然后热重载 mihomo
 #
@@ -159,9 +159,8 @@ render_payload() {   # render_payload <payload.json>
     _selected="$(jf '@.default_socks5_id')"
     printf '{"exits":[%s],"selected":"%s"}\n' "$_body" "$(json_esc "$_selected")" > "$_stage/exits.json"
 
-    # ---- 规则（供规则引擎/排障使用；设备侧规则引擎接入前先落盘）----
-    jsonfilter -i "$_p" -e '@.rules.dns_block[*]' > "$_stage/rules.dns" 2>/dev/null || true
-    jsonfilter -i "$_p" -e '@.rules.ip_block[*]' > "$_stage/rules.ip" 2>/dev/null || true
+    # 说明：payload.rules{dns_block,ip_block} 已废弃（无消费者）。访问规则走 assets[]
+    # 的 f50-oversea（allow）/ f50-deny（deny），由 sync_assets 落成 rule-provider。
 
     # ---- 首次默认开关：只在 enabled 文件不存在时写 ----
     if [ ! -e "$CFG_DIR/enabled" ]; then
@@ -174,7 +173,7 @@ render_payload() {   # render_payload <payload.json>
 
     chmod 600 "$_stage"/* 2>/dev/null || true
     # 原子替换；enabled 若有值一并带过去（仅首次）
-    for _f in config.env exits.json rules.dns rules.ip enabled; do
+    for _f in config.env exits.json enabled; do
         [ -e "$_stage/$_f" ] || continue
         mv -f "$_stage/$_f" "$CFG_DIR/$_f" || { rm -rf "$_stage"; log "apply_failed:$_f"; return 1; }
     done
