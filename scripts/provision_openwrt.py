@@ -1045,6 +1045,11 @@ def _ensure_cfgpull_setup(
     """给拉取器准备密钥/地址/基线资产（缺什么就跳过并说明，不阻塞配网）。"""
     res: dict[str, Any] = {"installed": False, "skipped": []}
 
+    # 一个参数都没给 → 什么都不做（不碰设备），避免在无关场景里产生副作用
+    if not any((device_code, cfg_url, device_key_file, pubkey_file, geodata_dir, base_whitelist_file)):
+        res["skipped"].append("nothing_to_do")
+        return res
+
     def _skip(why: str) -> None:
         res["skipped"].append(why)
 

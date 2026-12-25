@@ -248,12 +248,18 @@ def test_l2tp_deps_missing_files_raise(monkeypatch: pytest.MonkeyPatch, tmp_path
 
 
 # ---------------------------------------------------------------- cfgpull 接线（device.key/conf/基线）
-def test_cfgpull_setup_skips_without_url_or_device(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cfgpull_setup_skips_without_url_or_device(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(po, "ssh_run", lambda *_a, **_k: (0, "", ""))
     monkeypatch.setattr(po, "sftp_put_bytes", lambda *_a, **_k: None)
     res = po._ensure_cfgpull_setup(object(), object())
     assert res["installed"] is False
-    assert "no_cfg_url_or_device_code" in res["skipped"]
+    assert "nothing_to_do" in res["skipped"], "一个参数都没给时必须什么都不做"
+
+    # 只给了密钥、没给 URL：应明确报告缺 URL（而不是静默）
+    kf = tmp_path / "k"
+    kf.write_text("c" * 64, encoding="utf-8")
+    res2 = po._ensure_cfgpull_setup(object(), object(), device_key_file=kf)
+    assert "no_cfg_url_or_device_code" in res2["skipped"]
 
 
 def test_cfgpull_setup_writes_conf_and_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
