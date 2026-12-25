@@ -245,3 +245,60 @@ def test_l2tp_deps_missing_files_raise(monkeypatch: pytest.MonkeyPatch, tmp_path
     monkeypatch.setattr(po, "ssh_run", lambda *_a, **_k: (0, "L2TP_DEPS_OK=0\n", ""))
     with pytest.raises(FileNotFoundError, match="L2TP packages not found"):
         po._ensure_l2tp_deps(object(), object(), pkg_dir=tmp_path)
+
+
+# ---------------------------------------------------------------- cfgpull 接线（device.key/conf/基线）
+def test_cfgpull_setup_skips_without_url_or_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(po, "ssh_run", lambda *_a, **_k: (0, "", ""))
+    monkeypatch.setattr(po, "sftp_put_bytes", lambda *_a, **_k: None)
+    res = po._ensure_cfgpull_setup(object(), object())
+    assert res["installed"] is False
+    assert "no_cfg_url_or_device_code" in res["skipped"]
+
+
+def test_cfgpull_setup_writes_conf_and_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    puts: dict[str, bytes] = {}
+    monkeypatch.setattr(po, "sftp_put_bytes", lambda _s, data, path, **k: puts.__setitem__(path, data))
+    monkeypatch.setattr(po, "ssh_run", lambda *_a, **_k: (0, "", ""))
+    keyf = tmp_path / "device.key"
+    keyf.write_text("a" * 64 + "\n", encoding="utf-8")
+    res = po._ensure_cfgpull_setup(
+        object(), object(), device_code="645R4678", cfg_url="https://admin.example.com",
+        device_key_file=keyf, interval=600,
+    )
+    assert res["installed"] is True
+    conf = puts["/etc/f50pro/uplink/cfgpull.conf"].decode()
+    assert "CFGPULL_URL=" in conf and "admin.example.com" in conf
+    assert "CFGPULL_DEVICE_ID=" in conf and "645R4678" in conf
+    assert "CFGPULL_INTERVAL=600" in conf
+    assert puts["/etc/f50pro/uplink/device.key"].decode().strip() == "a" * 64
+
+
+def test_cfgpull_setup_rejects_bad_device_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(po, "sftp_put_bytes", lambda *_a, **_k: None)
+    monkeypatch.setattr(po, "ssh_run", lambda *_a, **_k: (0, "", ""))
+    keyf = tmp_path / "device.key"
+    keyf.write_text("not-a-hex-key\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="64 hex"):
+        po._ensure_cfgpull_setup(
+            object(), object(), device_code="X", cfg_url="https://a", device_key_file=keyf,
+        )
+
+
+def test_cfgpull_setup_seeds_geodata_and_whitelist(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    puts: dict[str, bytes] = {}
+    monkeypatch.setattr(po, "sftp_put_bytes", lambda _s, data, path, **k: puts.__setitem__(path, data))
+    monkeypatch.setattr(po, "ssh_run", lambda *_a, **_k: (0, "", ""))
+    gd = tmp_path / "geodata"; gd.mkdir()
+    (gd / "GeoSite.dat").write_bytes(b"GEO")
+    (gd / "Country.mmdb").write_bytes(b"MMDB")
+    wl = tmp_path / "f50-oversea.yaml"; wl.write_text("payload:\n  - '+.google.com'\n", encoding="utf-8")
+    keyf = tmp_path / "k"; keyf.write_text("b" * 64, encoding="utf-8")
+    res = po._ensure_cfgpull_setup(
+        object(), object(), device_code="X", cfg_url="https://a", device_key_file=keyf,
+        geodata_dir=gd, base_whitelist_file=wl,
+    )
+    assert res["geodata"] == ["GeoSite.dat", "Country.mmdb"]
+    assert puts["/etc/f50pro/uplink/mihomo/GeoSite.dat"] == b"GEO"
+    assert "/etc/f50pro/uplink/mihomo/ruleset/f50-oversea.yaml" in puts
+    assert '"source": "provision-base"' in puts["/etc/f50pro/uplink/versions.json"].decode()

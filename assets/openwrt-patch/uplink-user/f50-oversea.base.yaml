@@ -1,0 +1,33 @@
+# f50-oversea.base.yaml — 基线海外白名单（刷机时落盘；后续由 admin 下发覆盖）
+#
+# 用法：mihomo rule-provider（behavior: domain，payload 格式）
+# 规则命中顺序见 PLAN-access-rules.md §11：RULE-SET → GEOSITE,geolocation-!cn → GEOIP,!CN → MATCH,DIRECT
+#
+# 这里只放"最常用、最不该被漏掉"的一小撮；广度由 GeoSite.dat 兜底，
+# 精准清单由 admin 的 rule_sets 渲染后下发（日更）。
+payload:
+  - '+.google.com'
+  - '+.googleapis.com'
+  - '+.googlevideo.com'
+  - '+.gstatic.com'
+  - '+.youtube.com'
+  - '+.ytimg.com'
+  - '+.github.com'
+  - '+.githubusercontent.com'
+  - '+.wikipedia.org'
+  - '+.wikimedia.org'
+  - '+.openai.com'
+  - '+.chatgpt.com'
+  - '+.anthropic.com'
+  - '+.claude.ai'
+  - '+.x.com'
+  - '+.twitter.com'
+  - '+.facebook.com'
+  - '+.instagram.com'
+  - '+.telegram.org'
+  - '+.t.me'
+  - '+.whatsapp.com'
+  - '+.netflix.com'
+  - '+.spotify.com'
+  - '+.cloudflare.com'
+  - '+.apple.com'

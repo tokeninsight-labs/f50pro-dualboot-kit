@@ -12,13 +12,13 @@
 #
 # 用法：
 #   f50pro-cfgpull.sh            # 拉一次（cron/procd 定时调用）
-#   f50pro-cfgpull.sh daemon     # 常驻：每 CFGPULL_INTERVAL 秒拉一次（默认 7200）
+#   f50pro-cfgpull.sh daemon     # 常驻：每 CFGPULL_INTERVAL 秒拉一次（默认 900，带 0–60s 抖动）
 #   f50pro-cfgpull.sh render F   # 只渲染本地 payload（离线测试 / 排障）
 #
 # 配置：/etc/f50pro/uplink/cfgpull.conf（0600）
 #   CFGPULL_URL=https://admin.example.com
 #   CFGPULL_DEVICE_ID=645R4678
-#   CFGPULL_INTERVAL=7200
+#   CFGPULL_INTERVAL=900
 #   CFGPULL_INSECURE=0            # 1 = 跳过 TLS 证书校验（仅调试）
 #   CFGPULL_ALLOW_UNSIGNED=0      # 1 = 无 usign/公钥时也写入（仅调试，默认拒绝）
 #
@@ -249,10 +249,18 @@ case "${1:-fetch}" in
         ;;
     daemon)
         _interval="$(conf_get CFGPULL_INTERVAL)"
-        [ -n "$_interval" ] || _interval=7200
+        case "$_interval" in ''|*[!0-9]*) _interval=900 ;; esac
+        _backoff="$_interval"
         while :; do
-            do_fetch || true
-            sleep "$_interval"
+            if do_fetch; then
+                _backoff="$_interval"
+            else
+                # 失败退避：interval → 3× → 封顶 15 分钟（成功后恢复正常间隔）
+                _backoff=$((_backoff * 3))
+                [ "$_backoff" -gt 900 ] && _backoff=900
+            fi
+            # 0–60s 抖动，避免一批设备同时打点
+            sleep "$((_backoff + (RANDOM % 60)))" 2>/dev/null || sleep "$_backoff"
         done
         ;;
     fetch|"")

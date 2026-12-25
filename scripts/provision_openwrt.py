@@ -1025,6 +1025,114 @@ def _l2tp_deps_present(ssh) -> bool:
     return "L2TP_DEPS_OK=1" in (out or "")
 
 
+UPSTREAM_FLOW_DEFAULTS = {
+    "cfg_interval": 900,
+}
+
+
+def _ensure_cfgpull_setup(
+    ssh,
+    sftp,
+    *,
+    device_code: str | None = None,
+    cfg_url: str | None = None,
+    device_key_file: Path | None = None,
+    pubkey_file: Path | None = None,
+    interval: int | None = None,
+    geodata_dir: Path | None = None,
+    base_whitelist_file: Path | None = None,
+) -> dict[str, Any]:
+    """给拉取器准备密钥/地址/基线资产（缺什么就跳过并说明，不阻塞配网）。"""
+    res: dict[str, Any] = {"installed": False, "skipped": []}
+
+    def _skip(why: str) -> None:
+        res["skipped"].append(why)
+
+    # 1) cfgpull.conf（URL + 设备号 + 间隔）——缺任一项就不配置，拉取器会安静待机
+    if not cfg_url or not device_code:
+        _skip("no_cfg_url_or_device_code")
+    else:
+        iv = int(interval or UPSTREAM_FLOW_DEFAULTS["cfg_interval"])
+        body = (
+            f"CFGPULL_URL={_shq(cfg_url)}\n"
+            f"CFGPULL_DEVICE_ID={_shq(device_code)}\n"
+            f"CFGPULL_INTERVAL={iv}\n"
+            "CFGPULL_INSECURE=0\n"
+            "CFGPULL_ALLOW_UNSIGNED=0\n"
+        )
+        sftp_put_bytes(sftp, body.encode("utf-8"), "/etc/f50pro/uplink/cfgpull.conf", mode=0o600)
+        res["cfg_conf"] = {"url": cfg_url, "device": device_code, "interval": iv}
+
+    # 2) device.key（HMAC-SHA256(TEAM_SECRET, deviceID) 的 hex）
+    if device_key_file is None:
+        _skip("no_device_key_file")
+    else:
+        raw = Path(device_key_file).read_text(encoding="utf-8").strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", raw):
+            raise ValueError(f"device key must be 64 hex chars, got {len(raw)} chars")
+        sftp_put_bytes(sftp, (raw.lower() + "\n").encode("ascii"), "/etc/f50pro/uplink/device.key", mode=0o600)
+        res["device_key"] = "installed"
+
+    # 3) pubkey.usign（验签公钥）
+    if pubkey_file is not None and Path(pubkey_file).is_file():
+        sftp_put_bytes(sftp, Path(pubkey_file).read_bytes(), "/etc/f50pro/uplink/pubkey.usign", mode=0o644)
+        res["pubkey"] = "from_param"
+    else:
+        # 复用 updater 的公钥（同一套 usign 体系）
+        ssh_run(
+            ssh,
+            "mkdir -p /etc/f50pro/uplink; "
+            "[ -f /etc/f50pro/uplink/pubkey.usign ] || "
+            "[ -f /etc/f50pro-updater/pubkey.usign ] && cp -p /etc/f50pro-updater/pubkey.usign /etc/f50pro/uplink/pubkey.usign 2>/dev/null; "
+            "[ -f /etc/f50pro/uplink/pubkey.usign ] && echo PUBKEY_OK || echo PUBKEY_MISSING",
+            check=False,
+            timeout=20,
+        )
+        res["pubkey"] = "reused_or_missing" if res.get("device_key") else "skipped"
+
+    # 4) 基线 geodata（GeoSite.dat / Country.mmdb）—— 缺失时 mihomo 只是没有 GEOSITE 规则
+    if geodata_dir is None:
+        _skip("no_geodata_dir")
+    else:
+        gd = Path(geodata_dir)
+        want = [n for n in ("GeoSite.dat", "Country.mmdb") if (gd / n).is_file()]
+        if not want:
+            _skip("geodata_dir_empty")
+        else:
+            ssh_run(ssh, "mkdir -p /etc/f50pro/uplink/mihomo", timeout=15)
+            for name in want:
+                sftp_put_bytes(sftp, (gd / name).read_bytes(), f"/etc/f50pro/uplink/mihomo/{name}", mode=0o644)
+            res["geodata"] = want
+
+    # 5) 基线白名单（rule-provider）
+    if base_whitelist_file is None or not Path(base_whitelist_file).is_file():
+        _skip("no_base_whitelist")
+    else:
+        ssh_run(ssh, "mkdir -p /etc/f50pro/uplink/mihomo/ruleset", timeout=15)
+        sftp_put_bytes(
+            sftp,
+            Path(base_whitelist_file).read_bytes(),
+            "/etc/f50pro/uplink/mihomo/ruleset/f50-oversea.yaml",
+            mode=0o644,
+        )
+        res["base_whitelist"] = Path(base_whitelist_file).name
+
+    # 6) 版本基线 + 启用服务
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    versions = json.dumps({"config": 0, "assets": {}, "source": "provision-base", "at": stamp})
+    sftp_put_bytes(sftp, (versions + "\n").encode("utf-8"), "/etc/f50pro/uplink/versions.json", mode=0o600)
+    ssh_run(
+        ssh,
+        "for s in f50pro-cfgpull f50pro-report; do "
+        "[ -x /etc/init.d/$s ] && /etc/init.d/$s enable >/dev/null 2>&1; "
+        "[ -x /etc/init.d/$s ] && /etc/init.d/$s restart >/dev/null 2>&1 || true; done; true",
+        check=False,
+        timeout=40,
+    )
+    res["installed"] = bool(res.get("cfg_conf") and res.get("device_key"))
+    return res
+
+
 def _ensure_l2tp_deps(ssh, sftp, *, pkg_dir: Path | None = None) -> dict[str, Any]:
     """Install xl2tpd + pppol2tp plugin from local .apk files (no package manager network needed).
 
@@ -2924,6 +3032,13 @@ def provision_openwrt(
     user_page_root: str | None = None,
     admin_http_port: int | None = None,
     l2tp_pkg_dir: Path | None = None,
+    device_code: str | None = None,
+    cfg_url: str | None = None,
+    cfg_device_key_file: Path | None = None,
+    cfg_pubkey_file: Path | None = None,
+    cfg_interval: int | None = None,
+    geodata_dir: Path | None = None,
+    base_whitelist_file: Path | None = None,
 ) -> dict[str, Any]:
     """Configure OpenWrt after flashing, binding target backup/unit identity unless allow_planless_dev=True."""
     if profile_id not in PROFILES or not PROFILES[profile_id]["openwrt"]:
@@ -3414,6 +3529,18 @@ def provision_openwrt(
         # L2TP outer layer needs xl2tpd + pppol2tp.so; install from local .apk when not present.
         l2tp_res = _ensure_l2tp_deps(ssh_final, sftp_final, pkg_dir=l2tp_pkg_dir)
 
+        cfgpull_res = _ensure_cfgpull_setup(
+            ssh_final,
+            sftp_final,
+            device_code=device_code,
+            cfg_url=cfg_url,
+            device_key_file=cfg_device_key_file,
+            pubkey_file=cfg_pubkey_file,
+            interval=cfg_interval,
+            geodata_dir=geodata_dir,
+            base_whitelist_file=base_whitelist_file,
+        )
+
         # Split :80 (user page) from the admin UI port only when the caller supplies both knobs.
         if user_page_root and admin_http_port:
             http_res: dict[str, Any] = _ensure_http_split_ports(
@@ -3443,6 +3570,7 @@ def provision_openwrt(
         "uplink_user": uplink_res,
         "http_split": http_res,
         "l2tp_deps": l2tp_res,
+        "cfgpull": cfgpull_res,
         "wifi_repeater": repeater_res,
         "openwrt_updater": updater_res,
         "modular_openwrt": modular_info,
@@ -3502,6 +3630,13 @@ def main() -> int:
         type=Path,
         help="Directory with local xl2tpd-*.apk and ppp-mod-pppol2tp-*.apk (installed via apk extract)",
     )
+    parser.add_argument("--device-code", help="设备号（用于 cfgpull 的 CFGPULL_DEVICE_ID）")
+    parser.add_argument("--cfg-url", help="配置下发服务基址（如 https://admin.example.com）")
+    parser.add_argument("--cfg-device-key-file", type=Path, help="含 64 位 hex 的 HMAC 设备密钥文件")
+    parser.add_argument("--cfg-pubkey-file", type=Path, help="usign 公钥（缺省复用 updater 的）")
+    parser.add_argument("--cfg-interval", type=int, default=None, help="拉取间隔秒（默认 900）")
+    parser.add_argument("--geodata-dir", type=Path, help="基线 GeoSite.dat / Country.mmdb 目录")
+    parser.add_argument("--base-whitelist-file", type=Path, help="基线白名单 rule-provider（yaml）")
     parser.add_argument(
         "--user-account-password",
         help="Password for the restricted user account (default: the root password applied in this run)",
@@ -3540,6 +3675,13 @@ def main() -> int:
         skip_openwrt_updater=bool(args.skip_openwrt_updater),
         user_account_password=args.user_account_password,
         l2tp_pkg_dir=args.l2tp_pkg_dir,
+        device_code=args.device_code,
+        cfg_url=args.cfg_url,
+        cfg_device_key_file=args.cfg_device_key_file,
+        cfg_pubkey_file=args.cfg_pubkey_file,
+        cfg_interval=args.cfg_interval,
+        geodata_dir=args.geodata_dir,
+        base_whitelist_file=args.base_whitelist_file,
         user_page_root=args.user_page_root,
         admin_http_port=args.admin_http_port,
         ssh_host_key_sha256=args.ssh_host_key_sha256,

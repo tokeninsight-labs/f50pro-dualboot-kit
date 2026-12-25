@@ -9,7 +9,7 @@
 | `f50pro-uplink.sh` | `/usr/libexec/f50pro-uplink.sh` | **状态机 + 路由 + kill-switch**（唯一权威） |
 | `f50pro-uplink-connector.sh` | `/usr/libexec/f50pro-uplink-connector.sh` | 隧道连接器（L2TP：xl2tpd + ppp，可选 strongswan） |
 | `f50pro-cfgpull.sh` | `/usr/libexec/f50pro-cfgpull.sh` | 拉取签名配置并渲染 `config.env` / `exits.json` / 规则（不影响用户开关与已选出口） |
-| `f50pro-cfgpull.init` | `/etc/init.d/f50pro-cfgpull` | 定时拉取（默认 2 小时；未配置时待机） |
+| `f50pro-cfgpull.init` | `/etc/init.d/f50pro-cfgpull` | 定时拉取（默认 900s + 抖动；未配置时待机） |
 | `f50pro-report.sh` | `/usr/libexec/f50pro-report.sh` | 上报运行状态（链路/当前出口/配置指纹/规则数），**不含凭据** |
 | `f50pro-report.init` | `/etc/init.d/f50pro-report` | 定时上报（默认 5 分钟） |
 | `f50pro-uplink.init` | `/etc/init.d/f50pro-uplink` | procd supervisor（每 3 s tick） |
@@ -101,7 +101,7 @@ UPLINK_IPSEC_PSK=
 /etc/f50pro/uplink/cfgpull.conf    # 0600
   CFGPULL_URL=https://admin.example.com
   CFGPULL_DEVICE_ID=645R4678
-  CFGPULL_INTERVAL=7200
+  CFGPULL_INTERVAL=900
 /etc/f50pro/uplink/device.key      # 每台设备自己的 HMAC 密钥（64 hex，刷机时写入）
 /etc/f50pro/uplink/pubkey.usign    # usign 公钥
 ```
