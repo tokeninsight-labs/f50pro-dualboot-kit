@@ -793,7 +793,7 @@ def _render_config_for_test(sandbox: dict[str, Path], *, exits: dict | None = EX
 def test_split_config_is_whitelist_mode_with_direct_default(sandbox: dict[str, Path]) -> None:
     cfg = _render_config_for_test(sandbox, geodata=True)
     assert "mode: rule" in cfg, "必须是规则模式（不是 global 全量代理）"
-    assert "MATCH,DIRECT" in cfg, "默认直连（白名单模式）"
+    assert "MATCH,wan" in cfg, "默认直连（白名单模式，且必须绑 WAN，否则会被 mihomo 判为回环）"
     assert "GEOSITE,geolocation-!cn,exit" in cfg
     assert "GEOIP,!CN,exit,no-resolve" in cfg
 
@@ -819,6 +819,7 @@ def test_split_config_dns_policy_is_bidirectional(sandbox: dict[str, Path]) -> N
     assert "'geosite:geolocation-!cn'" in cfg
     assert "dns-query#exit" in cfg, "海外域名必须经出口解析（防污染）"
     assert "enhanced-mode: normal" in cfg, "不使用 fake-ip"
+    assert "sniffer:" in cfg and "enable: true" in cfg, "无 fake-ip 时必须开 sniffer 才能拿到域名"
 
 
 def test_split_config_uses_rule_set_only_when_provider_exists(sandbox: dict[str, Path]) -> None:

@@ -257,14 +257,24 @@ write_mihomo_config() {   # 白名单分流配置（mode: rule，默认直连）
         printf '  enhanced-mode: normal\n'
         printf '  nameserver:\n'
         _oifs="$IFS"; IFS=','
-        for _s in $_dom_dns; do IFS="$_oifs"; [ -n "$_s" ] && printf "    - '%s'\n" "$_s"; IFS=','; done
+        for _s in $_dom_dns; do IFS="$_oifs"; [ -n "$_s" ] && printf "    - '%s#wan'\n" "$_s"; IFS=','; done
         IFS="$_oifs"
         printf '  nameserver-policy:\n'
         printf "    'geosite:cn':\n"
-        IFS=','; for _s in $_dom_dns; do IFS="$_oifs"; [ -n "$_s" ] && printf "      - '%s'\n" "$_s"; IFS=','; done
+        IFS=','; for _s in $_dom_dns; do IFS="$_oifs"; [ -n "$_s" ] && printf "      - '%s#wan'\n" "$_s"; IFS=','; done
         IFS="$_oifs"
         printf "    'geosite:geolocation-!cn':\n"
         printf "      - '%s#%s'\n" "$_over_dns" "$_ov"
+        # sniffer：不用 fake-ip 时，mihomo 不会保存 IP→域名映射，
+        # 必须从 TLS SNI / HTTP Host 里拿域名，否则域名规则（GEOSITE/RULE-SET）对 TCP 连接不生效。
+        printf 'sniffer:\n'
+        printf '  enable: true\n'
+        printf '  override-destination: false\n'
+        printf '  sniff:\n'
+        printf '    TLS:\n'
+        printf '      ports: [443, 8443]\n'
+        printf '    HTTP:\n'
+        printf '      ports: [80, 8080]\n'
         printf 'tun:\n'
         printf '  enable: true\n'
         printf '  device: %s\n' "$(yaml_quote "$_tun")"
@@ -282,7 +292,7 @@ write_mihomo_config() {   # 白名单分流配置（mode: rule，默认直连）
         [ -f "$_provider" ] && printf '  - RULE-SET,f50-oversea,%s\n' "$_ov"
         geodata_ready && printf '  - GEOSITE,geolocation-!cn,%s\n' "$_ov"
         printf '  - GEOIP,!CN,%s,no-resolve\n' "$_ov"
-        printf '  - MATCH,DIRECT\n'
+        printf '  - MATCH,wan\n'
     } > "$_tmp" 2>/dev/null || return 1
     chmod 600 "$_tmp" 2>/dev/null || true
     mv -f "$_tmp" "$MIHOMO_CFG" || return 1
@@ -303,6 +313,8 @@ ensure_mihomo() {   # 配置没变就复用，变了才重启
         return 0
     fi
     mihomo_stop
+    # DNS 缓存（cache.db）里可能残留切换前的（甚至被污染的）解析结果，重启时一并清掉
+    rm -f "$MIHOMO_DIR/cache.db" 2>/dev/null || true
     mkdir -p "$STATE_DIR" 2>/dev/null || true
     ( cd "$MIHOMO_DIR" && "$(mihomo_bin)" -d "$MIHOMO_DIR" -f "$MIHOMO_CFG" >"$MIHOMO_LOG" 2>&1 & echo $! ) \
         > "$MIHOMO_PID" 2>/dev/null || return 1
@@ -351,13 +363,31 @@ tun_ready() { "$IP" -o link show "$(tun_iface)" >/dev/null 2>&1; }
 DNSMASQ_ENTRY="127.0.0.1#1053"
 dnsmasq_on() {
     command -v uci >/dev/null 2>&1 || return 0
-    if uci -q get dhcp.@dnsmasq[0].server 2>/dev/null | grep -qx "$DNSMASQ_ENTRY"; then
+    _dom="$(cfg UPLINK_DNS_FALLBACK 223.5.5.5)"
+    # uci 返回的是空格分隔的一行；必须按词比较，否则每次 tick 都会重复追加（真机踩过：48 份）
+    _cur="$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null)"
+    _ok_mihomo=0; _ok_dom=0; _need=0
+    for _s in $_cur; do
+        [ "$_s" = "$DNSMASQ_ENTRY" ] && { _ok_mihomo=$((_ok_mihomo + 1)); continue; }
+        [ "$_s" = "$_dom" ] && _ok_dom=$((_ok_dom + 1))
+    done
+    if [ "$_ok_mihomo" = "1" ] && [ "$_ok_dom" -ge 1 ]; then
         return 0
     fi
+    # 需要重建：保留其它条目（去重），再确保 mihomo + 国内备用各一条
+    _keep=""
+    for _s in $_cur; do
+        [ "$_s" = "$DNSMASQ_ENTRY" ] && continue
+        case " $_keep " in *" $_s "*) continue ;; esac
+        _keep="$_keep $_s"
+    done
+    uci -q delete dhcp.@dnsmasq[0].server 2>/dev/null || true
     uci add_list "dhcp.@dnsmasq[0].server=$DNSMASQ_ENTRY" 2>/dev/null || true
-    # 没有国内备用上游时补一个，避免 mihomo 挂掉导致 LAN 完全无法解析
-    uci -q get dhcp.@dnsmasq[0].server 2>/dev/null | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' \
-        || uci add_list "dhcp.@dnsmasq[0].server=$(cfg UPLINK_DNS_FALLBACK 223.5.5.5)" 2>/dev/null || true
+    uci add_list "dhcp.@dnsmasq[0].server=$_dom" 2>/dev/null || true
+    for _s in $_keep; do
+        [ "$_s" = "$_dom" ] && continue
+        uci add_list "dhcp.@dnsmasq[0].server=$_s" 2>/dev/null || true
+    done
     uci commit dhcp 2>/dev/null || true
     printf '1\n' > "$CFG_DIR/.dnsmasq-managed" 2>/dev/null || true
     /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
@@ -366,7 +396,15 @@ dnsmasq_on() {
 dnsmasq_off() {
     [ -f "$CFG_DIR/.dnsmasq-managed" ] || return 0
     command -v uci >/dev/null 2>&1 || return 0
-    uci -q del_list "dhcp.@dnsmasq[0].server=$DNSMASQ_ENTRY" 2>/dev/null || true
+    _cur="$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null)"
+    _keep=""
+    for _s in $_cur; do
+        [ "$_s" = "$DNSMASQ_ENTRY" ] && continue
+        case " $_keep " in *" $_s "*) continue ;; esac
+        _keep="$_keep $_s"
+    done
+    uci -q delete dhcp.@dnsmasq[0].server 2>/dev/null || true
+    for _s in $_keep; do uci add_list "dhcp.@dnsmasq[0].server=$_s" 2>/dev/null || true; done
     uci commit dhcp 2>/dev/null || true
     rm -f "$CFG_DIR/.dnsmasq-managed" 2>/dev/null || true
     /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
