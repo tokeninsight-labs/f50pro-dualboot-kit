@@ -56,6 +56,9 @@ cfg() {
 }
 
 enabled() { [ -r "$ENABLED_FILE" ] && [ "$(cat "$ENABLED_FILE" 2>/dev/null)" = "1" ]; }
+# 管理端判定不可用（无专线/型号不支持/客户关闭）→ 直连，不应用 l2tp/socks5。
+# 缺省为 1，兼容尚未接入资源模型的旧配置。
+feature_allowed() { [ "$(cfg UPLINK_FEATURE_ALLOWED 1)" = "1" ]; }
 
 # ---------- 出口节点（SOCKS5 proxy 池）----------
 # 数据源：/etc/f50pro/uplink/exits.json（由签名配置下发写入；见 portal-api.md）
@@ -117,6 +120,11 @@ wan_snapshot() {
     printf 'WAN_VIA=%s\nWAN_DEV=%s\n' "$_via" "$_dev" > "$WAN_SAVED" 2>/dev/null || true
 }
 
+route_clear_probe() {
+    _probe="$(cfg UPLINK_PROBE_IP 1.1.1.1)"
+    "$IP" route del "$_probe/32" 2>/dev/null || true
+}
+
 route_direct() {
     wan_snapshot
     _via="$(sed -n 's/^WAN_VIA=//p' "$WAN_SAVED" 2>/dev/null | head -1)"
@@ -155,6 +163,9 @@ tunnel_iface() {
 tunnel_healthy() {
     _if="$1"
     _probe="$(cfg UPLINK_PROBE_IP 1.1.1.1)"
+    # kill-switch 会把 default 指向 blackhole；探针若走正常路由就永远探不通（会自己把自己黑洞掉）。
+    # 给探针 IP 钉一条固定走隧道的 /32 主机路由，保证健康检查独立于默认路由状态。
+    "$IP" route replace "$_probe/32" dev "$_if" 2>/dev/null || true
     "$PING" -c 1 -W 2 -I "$_if" "$_probe" >/dev/null 2>&1
 }
 
@@ -331,9 +342,10 @@ tick_socks5() {
 }
 
 tick() {
-    if ! enabled; then
+    if ! enabled || ! feature_allowed; then
         state_write down ""
         mihomo_stop
+        route_clear_probe
         route_direct
         [ -x "$CONNECTOR" ] && "$CONNECTOR" down >/dev/null 2>&1 || true
         return 0

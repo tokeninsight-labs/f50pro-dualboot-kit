@@ -1256,6 +1256,11 @@ def _ensure_http_split_ports(ssh, sftp, *, user_page_root: str, admin_port: int)
 
 
 UPLINK_USER_FILES: tuple[tuple[str, str, int], ...] = (
+    # install.sh 会安装这些文件；漏了任何一项，staging 里就找不到，provision 直接失败。
+    ("f50pro-cfgpull.sh", "/usr/libexec/f50pro-cfgpull.sh", 0o755),
+    ("f50pro-cfgpull.init", "/etc/init.d/f50pro-cfgpull", 0o755),
+    ("f50pro-report.sh", "/usr/libexec/f50pro-report.sh", 0o755),
+    ("f50pro-report.init", "/etc/init.d/f50pro-report", 0o755),
     ("f50pro-uplink.rpcd", "/usr/libexec/rpcd/f50pro-uplink", 0o755),
     ("f50pro-sim.rpcd", "/usr/libexec/rpcd/f50pro-sim", 0o755),
     ("f50pro-uplink.sh", "/usr/libexec/f50pro-uplink.sh", 0o755),

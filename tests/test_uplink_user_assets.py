@@ -476,3 +476,289 @@ def test_conflicting_mihomo_instance_blocks_and_reports(sandbox: dict[str, Path]
     assert st["state"] == "error" and st["error"] == "conflict:openclash"
     assert "route replace default blackhole" in (sandbox["tmp"] / "ip.log").read_text()
     assert not (sandbox["cfg"] / "mihomo" / "config.yaml").exists(), "冲突时不得启动自己的数据面"
+
+
+# ---------------------------------------------------------------- 6) 配置拉取器
+CFGPULL_SH = ASSET_DIR / "f50pro-cfgpull.sh"
+
+CFGPULL_PAYLOAD = {
+    "feature_allowed": True,
+    "default_enabled": False,
+    "l2tp": {"server": "vpn.example.com", "user": "u1", "pass": "p1",
+             "psk": "psk-1", "mtu": 1380, "ipsec": True},
+    "exits": [
+        {"id": "hk-01", "label": "出口-香港-01", "region": "HK", "host": "10.0.0.1",
+         "port": 1080, "user": "eu1", "pass": "ep1"},
+        {"id": "jp-02", "label": "出口-日本-02", "region": "JP", "host": "10.0.0.2",
+         "port": 1081, "user": "eu2", "pass": "ep2"},
+    ],
+    "default_socks5_id": "jp-02",
+    "rules": {"dns_block": ["ads.example.com", "tracker.example.net"],
+              "ip_block": ["203.0.113.0/24"]},
+}
+
+_JSONFILTER_STUB = r'''#!/usr/bin/env python3
+import json, re, sys
+args = sys.argv[1:]
+expr = args[args.index('-e') + 1] if '-e' in args else ''
+src = args[args.index('-i') + 1] if '-i' in args else None
+doc = json.load(open(src, encoding='utf-8')) if src else json.load(sys.stdin)
+
+def emit(v):
+    if v is None:
+        return
+    if v is True:
+        print('true')
+    elif v is False:
+        print('false')
+    else:
+        print(v)
+
+m = re.fullmatch(r"@\.exits\[@\.id='([^']*)'\]\.(\w+)", expr)
+if m:
+    want, field = m.groups()
+    for e in doc.get('exits') or []:
+        if str(e.get('id')) == want:
+            emit(e.get(field))
+    sys.exit(0)
+if expr.endswith('[*]'):
+    cur = doc
+    for part in expr[2:-3].split('.'):
+        cur = cur.get(part) if isinstance(cur, dict) else None
+    for v in cur or []:
+        emit(v)
+    sys.exit(0)
+m = re.fullmatch(r"@\.([\w.]+)\[\*\]\.(\w+)", expr)
+if m:
+    cur = doc
+    for part in m.group(1).split('.'):
+        cur = cur.get(part) if isinstance(cur, dict) else None
+    for v in cur or []:
+        emit(v.get(m.group(2)))
+    sys.exit(0)
+cur = doc
+for part in expr.lstrip('@.').split('.'):
+    if not part:
+        continue
+    cur = cur.get(part) if isinstance(cur, dict) else None
+emit(cur)
+'''
+
+
+def _cfgpull_sandbox(tmp_path: Path, payload: dict) -> dict[str, Path]:
+    bindir = tmp_path / "bin"
+    cfg = tmp_path / "cfg"
+    state = tmp_path / "state"
+    for d in (bindir, cfg, state):
+        d.mkdir(parents=True, exist_ok=True)
+    jf = bindir / "jsonfilter"
+    jf.write_text(_JSONFILTER_STUB, encoding="utf-8")
+    jf.chmod(0o755)
+    logger = bindir / "logger"
+    logger.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    logger.chmod(0o755)
+    payload_file = tmp_path / "payload.json"
+    payload_file.write_text(json.dumps(payload), encoding="utf-8")
+    return {"bin": bindir, "cfg": cfg, "state": state, "payload": payload_file, "tmp": tmp_path}
+
+
+def _run_cfgpull(sandbox: dict[str, Path], *args: str, env_extra: dict | None = None) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    env["PATH"] = f"{sandbox['bin']}:{env['PATH']}"
+    env["F50PRO_UPLINK_CFG_DIR"] = str(sandbox["cfg"])
+    env["F50PRO_UPLINK_STATE_DIR"] = str(sandbox["state"])
+    env["F50PRO_UPLINK_NO_RELOAD"] = "1"
+    env["F50PRO_UPLINK_LOGGER"] = str(sandbox["bin"] / "logger")
+    if env_extra:
+        env.update(env_extra)
+    return subprocess.run(["sh", str(CFGPULL_SH), *args], capture_output=True, text=True, env=env)
+
+
+def test_cfgpull_render_writes_config_exits_and_rules(tmp_path: Path) -> None:
+    sandbox = _cfgpull_sandbox(tmp_path, CFGPULL_PAYLOAD)
+    (sandbox["cfg"] / "enabled").write_text("0\n")
+    (sandbox["cfg"] / "selected_exit").write_text("hk-01\n")
+
+    r = _run_cfgpull(sandbox, "render", str(sandbox["payload"]))
+    assert r.returncode == 0, r.stderr
+
+    env_text = (sandbox["cfg"] / "config.env").read_text()
+    assert "UPLINK_L2TP_SERVER='vpn.example.com'" in env_text
+    assert "UPLINK_L2TP_USER='u1'" in env_text
+    assert "UPLINK_L2TP_PASS='p1'" in env_text
+    assert "UPLINK_IPSEC_ENABLE=1" in env_text
+    assert "UPLINK_L2TP_MTU='1380'" in env_text
+    assert "UPLINK_FEATURE_ALLOWED=1" in env_text
+
+    exits = json.loads((sandbox["cfg"] / "exits.json").read_text())
+    assert [e["id"] for e in exits["exits"]] == ["hk-01", "jp-02"]
+    assert exits["exits"][0] == {
+        "id": "hk-01", "label": "出口-香港-01", "region": "HK", "host": "10.0.0.1",
+        "port": 1080, "user": "eu1", "pass": "ep1",
+    }
+    assert exits["selected"] == "jp-02"
+
+    assert (sandbox["cfg"] / "rules.dns").read_text().split() == ["ads.example.com", "tracker.example.net"]
+    assert (sandbox["cfg"] / "rules.ip").read_text().split() == ["203.0.113.0/24"]
+
+    # 用户开关与已选出口绝不被覆盖
+    assert (sandbox["cfg"] / "enabled").read_text().strip() == "0"
+    assert (sandbox["cfg"] / "selected_exit").read_text().strip() == "hk-01"
+
+
+def test_cfgpull_render_creates_default_enabled_once(tmp_path: Path) -> None:
+    sandbox = _cfgpull_sandbox(tmp_path, CFGPULL_PAYLOAD)
+    _run_cfgpull(sandbox, "render", str(sandbox["payload"]))
+    assert (sandbox["cfg"] / "enabled").read_text().strip() == "0"
+
+    # 用户后来打开，再拉一次不得覆盖
+    (sandbox["cfg"] / "enabled").write_text("1\n")
+    _run_cfgpull(sandbox, "render", str(sandbox["payload"]))
+    assert (sandbox["cfg"] / "enabled").read_text().strip() == "1"
+
+
+def test_cfgpull_render_feature_disallowed_and_empty_exits(tmp_path: Path) -> None:
+    payload = {"feature_allowed": False, "l2tp": {}, "exits": [],
+               "default_socks5_id": "", "rules": {"dns_block": []}}
+    sandbox = _cfgpull_sandbox(tmp_path, payload)
+    _run_cfgpull(sandbox, "render", str(sandbox["payload"]))
+    env_text = (sandbox["cfg"] / "config.env").read_text()
+    assert "UPLINK_FEATURE_ALLOWED=0" in env_text
+    exits = json.loads((sandbox["cfg"] / "exits.json").read_text())
+    assert exits["exits"] == [] and exits["selected"] == ""
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="需要 openssl 计算 HMAC")
+def test_cfgpull_fetch_signs_path_and_verifies(tmp_path: Path) -> None:
+    import hmac
+    from hashlib import sha256
+
+    sandbox = _cfgpull_sandbox(tmp_path, CFGPULL_PAYLOAD)
+    key_hex = "00112233445566778899aabbccddeeff" * 2
+    (sandbox["cfg"] / "device.key").write_text(key_hex + "\n")
+    (sandbox["cfg"] / "pubkey.usign").write_text("fake-pub\n")
+    (sandbox["cfg"] / "cfgpull.conf").write_text(
+        "CFGPULL_URL=https://admin.example.com\nCFGPULL_DEVICE_ID=645R4678\n")
+
+    # 桩 curl：按 URL 写 payload/sig，并把参数记到日志
+    curl = sandbox["bin"] / "curl"
+    curl.write_text(
+        "#!/bin/sh\n"
+        'echo "$@" >> "' + str(sandbox["tmp"] / "curl.log") + '"\n'
+        'out=""; last=""\n'
+        'while [ $# -gt 0 ]; do case "$1" in -o) shift; out="$1" ;; -H|--max-time|-k) shift ;; esac; last="$1"; shift; done\n'
+        'case "$last" in\n'
+        '  *.sig) printf "c2ln\n" > "$out" ;;\n'
+        '  *) cp "' + str(sandbox["payload"]) + '" "$out" ;;\n'
+        'esac\n'
+    )
+    curl.chmod(0o755)
+    usign = sandbox["bin"] / "usign"
+    usign.write_text("#!/bin/sh\nexit 0\n")
+    usign.chmod(0o755)
+
+    r = _run_cfgpull(sandbox, "fetch")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (sandbox["cfg"] / "exits.json").exists()
+
+    log = (sandbox["tmp"] / "curl.log").read_text().splitlines()
+    assert len(log) == 2
+    key = bytes.fromhex(key_hex)
+    for line in log:
+        parts = line.split()
+        dev = parts[parts.index("X-F50-Device:") + 1]
+        ts = parts[parts.index("X-F50-Ts:") + 1]
+        sig = parts[parts.index("X-F50-Sig:") + 1]
+        url = parts[-1]
+        path = "/" + url.split("/", 3)[3]
+        want = hmac.new(key, f"{dev}\n{ts}\n{path}".encode(), sha256).hexdigest()
+        assert sig == want, f"签名不匹配：{path}"
+
+
+# ---------------------------------------------------------------- 7) 状态上报
+REPORT_SH = ASSET_DIR / "f50pro-report.sh"
+
+
+def test_report_sends_status_without_credentials(tmp_path: Path) -> None:
+    sandbox = _cfgpull_sandbox(tmp_path, CFGPULL_PAYLOAD)
+    cfg = sandbox["cfg"]
+    key_hex = "00112233445566778899aabbccddeeff" * 2
+    (cfg / "device.key").write_text(key_hex + "\n")
+    (cfg / "cfgpull.conf").write_text(
+        "CFGPULL_URL=https://admin.example.com\nCFGPULL_DEVICE_ID=645R4678\nF50PRO_CLIENT_VERSION=9.9.9\n")
+    (cfg / "config.env").write_text("UPLINK_FEATURE_ALLOWED=1\n")
+    (cfg / ".config.sha256").write_text("a" * 64 + "\n")
+    (cfg / "exits.json").write_text(json.dumps({"exits": CFGPULL_PAYLOAD["exits"], "selected": "jp-02"}))
+    (cfg / "selected_exit").write_text("hk-01\n")
+    (cfg / "rules.dns").write_text("ads.example.com\ntracker.example.net\n")
+    (cfg / "rules.ip").write_text("203.0.113.0/24\n")
+
+    uplink = sandbox["bin"] / "uplink-stub"
+    uplink.write_text(
+        "#!/bin/sh\n"
+        'printf \'%s\\n\' \'{"ok":1,"enabled":1,"state":"up","mode":"socks5","iface":"f50tun0",'
+        '"error":"","exit":{"id":"hk-01","label":"输出","region":"HK"}}\'\n'
+    )
+    uplink.chmod(0o755)
+
+    capture = tmp_path / "body.json"
+    curl = sandbox["bin"] / "curl"
+    curl.write_text(
+        "#!/bin/sh\n"
+        'echo "$@" >> "' + str(tmp_path / "curl.log") + '"\n'
+        'body=""; last=""\n'
+        'while [ $# -gt 0 ]; do\n'
+        '  case "$1" in\n'
+        '    --data-binary) shift; case "$1" in @*) body="$(cat "${1#@}")" ;; *) body="$1" ;; esac ;;\n'
+        '    -H|--max-time|-X) shift ;;\n'
+        '  esac\n'
+        '  last="$1"; shift\n'
+        'done\n'
+        'printf "%s" "$body" > "' + str(capture) + '"\n'
+        'printf "{}"\n'
+    )
+    curl.chmod(0o755)
+
+    env = dict(os.environ)
+    env["PATH"] = f"{sandbox['bin']}:{env['PATH']}"
+    env["F50PRO_UPLINK_CFG_DIR"] = str(cfg)
+    env["F50PRO_UPLINK_STATE_DIR"] = str(sandbox["state"])
+    env["F50PRO_UPLINK_BIN"] = str(uplink)
+    env["F50PRO_UPLINK_LOGGER"] = str(sandbox["bin"] / "logger")
+    r = subprocess.run(["sh", str(REPORT_SH), "once"], capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+
+    body = json.loads(capture.read_text())
+    assert body["state"] == "up" and body["mode"] == "socks5"
+    assert body["enabled"] is True and body["feature_allowed"] is True
+    assert body["selected_exit_id"] == "hk-01"
+    assert body["exit_count"] == 2
+    assert body["rules_dns_count"] == 2 and body["rules_ip_count"] == 1
+    assert body["client_version"] == "9.9.9"
+    assert len(body["config_sha256"]) == 64
+
+    # 凭据绝不能出现在上报体里
+    blob = json.dumps(body)
+    for secret in ("eu1", "ep1", "eu2", "ep2", "10.0.0.1", "10.0.0.2"):
+        assert secret not in blob, f"上报泄露了 {secret}"
+
+    # 签名覆盖 /v1/device/<id>/status
+    log = (tmp_path / "curl.log").read_text()
+    assert "/v1/device/645R4678/status" in log
+    assert "X-F50-Sig:" in log
+
+
+def test_report_without_config_is_noop(tmp_path: Path) -> None:
+    sandbox = _cfgpull_sandbox(tmp_path, {})
+    curl = sandbox["bin"] / "curl"
+    curl.write_text("#!/bin/sh\ntouch " + str(tmp_path / "called") + "\n")
+    curl.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = f"{sandbox['bin']}:{env['PATH']}"
+    env["F50PRO_UPLINK_CFG_DIR"] = str(sandbox["cfg"])
+    env["F50PRO_UPLINK_STATE_DIR"] = str(sandbox["state"])
+    env["F50PRO_UPLINK_BIN"] = "/bin/true"
+    env["F50PRO_UPLINK_LOGGER"] = str(sandbox["bin"] / "logger")
+    r = subprocess.run(["sh", str(REPORT_SH), "once"], capture_output=True, text=True, env=env)
+    assert r.returncode == 0
+    assert not (tmp_path / "called").exists()

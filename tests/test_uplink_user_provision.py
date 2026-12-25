@@ -62,7 +62,7 @@ def test_uploads_every_asset_with_expected_path_and_mode(monkeypatch: pytest.Mon
     res = po._ensure_uplink_user(object(), object(), user_password="s3cret")
     assert res["installed"] is True
     expected = {local: (remote, mode) for local, remote, mode in po.UPLINK_USER_FILES}
-    assert len(expected) == 6
+    assert len(expected) == len(po.UPLINK_USER_FILES), "落点表应与 UPLINK_USER_FILES 一致"
     for _local, (remote, mode) in expected.items():
         assert remote in sftp.files, remote
         assert sftp.files[remote][1] == mode

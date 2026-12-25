@@ -8,6 +8,10 @@
 | `f50pro-uplink.rpcd` | `/usr/libexec/rpcd/f50pro-uplink` | rpcd 插件：`status/enable/disable/reload/diag` |
 | `f50pro-uplink.sh` | `/usr/libexec/f50pro-uplink.sh` | **状态机 + 路由 + kill-switch**（唯一权威） |
 | `f50pro-uplink-connector.sh` | `/usr/libexec/f50pro-uplink-connector.sh` | 隧道连接器（L2TP：xl2tpd + ppp，可选 strongswan） |
+| `f50pro-cfgpull.sh` | `/usr/libexec/f50pro-cfgpull.sh` | 拉取签名配置并渲染 `config.env` / `exits.json` / 规则（不影响用户开关与已选出口） |
+| `f50pro-cfgpull.init` | `/etc/init.d/f50pro-cfgpull` | 定时拉取（默认 2 小时；未配置时待机） |
+| `f50pro-report.sh` | `/usr/libexec/f50pro-report.sh` | 上报运行状态（链路/当前出口/配置指纹/规则数），**不含凭据** |
+| `f50pro-report.init` | `/etc/init.d/f50pro-report` | 定时上报（默认 5 分钟） |
 | `f50pro-uplink.init` | `/etc/init.d/f50pro-uplink` | procd supervisor（每 3 s tick） |
 | `f50pro-sim.rpcd` | `/usr/libexec/rpcd/f50pro-sim` | rpcd 插件：`status/set_slot`（保守探测厂商方法） |
 | `f50pro-user.acl.json` | `/usr/share/rpcd/acl.d/f50pro-user.json` | 用户 ACL 组（默认拒绝 + 逐方法白名单） |
@@ -89,7 +93,38 @@ UPLINK_IPSEC_PSK=
 ```
 
 用户开关单独存 `/etc/f50pro/uplink/enabled`（`1`/`0`），**不与配置混在一起**，
-避免配置更新覆盖用户选择。
+避免配置更新覆盖用户选择。出口选择同样单独存 `/etc/f50pro/uplink/selected_exit`。
+
+### 配置拉取（cfgpull）
+
+```
+/etc/f50pro/uplink/cfgpull.conf    # 0600
+  CFGPULL_URL=https://admin.example.com
+  CFGPULL_DEVICE_ID=645R4678
+  CFGPULL_INTERVAL=7200
+/etc/f50pro/uplink/device.key      # 每台设备自己的 HMAC 密钥（64 hex，刷机时写入）
+/etc/f50pro/uplink/pubkey.usign    # usign 公钥
+```
+
+```sh
+f50pro-cfgpull.sh            # 拉一次
+f50pro-cfgpull.sh render f.json  # 只渲染本地 payload（排障）
+```
+
+- 请求签名覆盖 `设备号\n时间戳\n路径`；用 `openssl` 计算，每台设备独立密钥。
+- 响应用 `usign -V` 验签；失败或缺少公钥时**默认拒绝写入**（调试可 `CFGPULL_ALLOW_UNSIGNED=1`）。
+- 渲染是原子的（staging → mv），只写 `config.env` / `exits.json` / `rules.dns` / `rules.ip`；
+  **永不覆盖** `enabled` 与 `selected_exit`。
+- `feature_allowed=0` 时状态机按直连处理（不建链、不启用 socks5），但配置文件保留。
+
+### 状态上报
+
+`f50pro-report.sh` 复用上面的 `CFGPULL_URL` / `CFGPULL_DEVICE_ID` / `device.key`，
+把 `f50pro-uplink.sh status` 的结果与配置指纹 POST 到
+`/v1/device/{device_id}/status`（同样 HMAC 签名，覆盖路径）。
+
+可选的 `REPORT_INTERVAL`（默认 300 秒）与 `F50PRO_CLIENT_VERSION` 写在 `cfgpull.conf` 里。
+后台「设备 → 状态」可以看到在线/离线、链路状态、当前出口、规则数与配置是否同步。
 
 ## 安装
 

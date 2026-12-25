@@ -45,9 +45,11 @@ run mkdir -p /etc/f50pro/uplink /usr/libexec/rpcd /usr/share/rpcd/acl.d /etc/ini
 run chmod 700 /etc/f50pro/uplink
 run chmod 600 /etc/f50pro/uplink/config.env 2>/dev/null || true
 
-say "2/6 安装状态机与连接器"
+say "2/6 安装状态机、连接器与配置拉取器"
 run install -m 0755 "$SRC_DIR/f50pro-uplink.sh" /usr/libexec/f50pro-uplink.sh
 run install -m 0755 "$SRC_DIR/f50pro-uplink-connector.sh" /usr/libexec/f50pro-uplink-connector.sh
+run install -m 0755 "$SRC_DIR/f50pro-cfgpull.sh" /usr/libexec/f50pro-cfgpull.sh
+run install -m 0755 "$SRC_DIR/f50pro-report.sh" /usr/libexec/f50pro-report.sh
 
 say "3/6 安装 rpcd 插件"
 run install -m 0755 "$SRC_DIR/f50pro-uplink.rpcd" /usr/libexec/rpcd/f50pro-uplink
@@ -55,6 +57,8 @@ run install -m 0755 "$SRC_DIR/f50pro-sim.rpcd" /usr/libexec/rpcd/f50pro-sim
 
 say "4/6 安装 init 与 ACL"
 run install -m 0755 "$SRC_DIR/f50pro-uplink.init" /etc/init.d/f50pro-uplink
+run install -m 0755 "$SRC_DIR/f50pro-cfgpull.init" /etc/init.d/f50pro-cfgpull
+run install -m 0755 "$SRC_DIR/f50pro-report.init" /etc/init.d/f50pro-report
 run install -m 0644 "$SRC_DIR/f50pro-user.acl.json" /usr/share/rpcd/acl.d/f50pro-user.json
 
 say "5/6 用户账号（${USER_NAME}）"
@@ -92,6 +96,11 @@ else
     /etc/init.d/rpcd reload >/dev/null 2>&1 || /etc/init.d/rpcd restart >/dev/null 2>&1 || true
     /etc/init.d/f50pro-uplink enable >/dev/null 2>&1 || true
     /etc/init.d/f50pro-uplink restart >/dev/null 2>&1 || true
+    # 拉取器：未配置 cfgpull.conf 时只待机，无副作用
+    /etc/init.d/f50pro-cfgpull enable >/dev/null 2>&1 || true
+    /etc/init.d/f50pro-cfgpull restart >/dev/null 2>&1 || true
+    /etc/init.d/f50pro-report enable >/dev/null 2>&1 || true
+    /etc/init.d/f50pro-report restart >/dev/null 2>&1 || true
 fi
 
 echo
