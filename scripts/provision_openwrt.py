@@ -1114,6 +1114,14 @@ def _ensure_cfgpull_setup(
         _skip("no_base_whitelist")
     else:
         ssh_run(ssh, "mkdir -p /etc/f50pro/uplink/mihomo/ruleset", timeout=15)
+        # 清掉旧命名的基线文件（f50-oversea / f50-deny 已废弃，设备不再读它们）
+        ssh_run(
+            ssh,
+            "rm -f /etc/f50pro/uplink/mihomo/ruleset/f50-oversea.yaml "
+            "/etc/f50pro/uplink/mihomo/ruleset/f50-deny.yaml",
+            check=False,
+            timeout=15,
+        )
         sftp_put_bytes(
             sftp,
             Path(base_whitelist_file).read_bytes(),
