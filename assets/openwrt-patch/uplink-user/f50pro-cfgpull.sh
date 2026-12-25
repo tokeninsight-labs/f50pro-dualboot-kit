@@ -5,6 +5,8 @@
 #   1) 用每台设备自己的 device.key 计算 HMAC，向管理端拉取 uplink.json + .sig
 #   2) 用 usign 公钥验签（默认失败即拒绝写入）
 #   3) 把 payload 渲染成设备侧文件：config.env / exits.json / rules.dns / rules.ip
+#   4) 按 payload.assets[] 做**版本检查**，只下载 rev/sha256 变了的资产（rule-provider / geodata），
+#      校验解压后的 sha256，原子替换（留 .prev），然后热重载 mihomo
 #
 # 绝不覆盖：
 #   - enabled（用户开关）
@@ -34,6 +36,9 @@ PUB_FILE="$CFG_DIR/pubkey.usign"
 LOG_FILE="$STATE_DIR/f50pro-cfgpull.state"
 LOGGER="${F50PRO_UPLINK_LOGGER:-logger}"
 UPLINK_BIN="${F50PRO_UPLINK_BIN:-/usr/libexec/f50pro-uplink.sh}"
+MIHOMO_DIR="${F50PRO_UPLINK_MIHOMO_DIR:-$CFG_DIR/mihomo}"
+AV_FILE="$CFG_DIR/assets.versions"    # 每行：<name> <rev> <sha256>（设备侧缓存，不是权威）
+ASSETS_CHANGED=0
 
 log() { "$LOGGER" -t f50pro-cfgpull "$*" 2>/dev/null || true; }
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -184,6 +189,94 @@ reload_uplink() {
     "$UPLINK_BIN" reload >/dev/null 2>&1 || true
 }
 
+# ---------------------------------------------------------------- 资产同步
+
+av_get() {   # av_get <name> <rev|sha256>
+    [ -r "$AV_FILE" ] || return 0
+    awk -v n="$1" -v f="${2:-rev}" '$1 == n { print (f == "rev" ? $2 : $3); exit }' "$AV_FILE" 2>/dev/null
+}
+
+av_put() {   # av_put <name> <rev> <sha256>
+    _avt="$AV_FILE.tmp"
+    : > "$_avt" 2>/dev/null || return 1
+    if [ -r "$AV_FILE" ]; then
+        awk -v n="$1" -v r="$2" -v s="$3" '
+            $1 == n { print n, r, s; seen = 1; next }
+            { print }
+            END { if (!seen) print n, r, s }
+        ' "$AV_FILE" >> "$_avt" 2>/dev/null
+    else
+        printf '%s %s %s\n' "$1" "$2" "$3" >> "$_avt"
+    fi
+    mv -f "$_avt" "$AV_FILE"
+}
+
+asset_target() {   # asset_target <kind> <name> → 设备侧落点
+    case "$1" in
+        rule-provider) printf '%s/ruleset/%s.yaml' "$MIHOMO_DIR" "$2" ;;
+        geodata)       printf '%s/%s' "$MIHOMO_DIR" "$2" ;;
+        *) return 1 ;;
+    esac
+}
+
+# 版本检查 + 下载 + 校验 + 原子替换。只处理 payload.assets[] 里列出的资产。
+# 需要 do_fetch 已设置 _base / _dev / _key。
+sync_assets() {
+    _ap="$1"
+    [ -r "$_ap" ] || return 1
+    have jsonfilter || { log "missing_dependency:jsonfilter"; return 1; }
+    _names="$(jsonfilter -i "$_ap" -e '@.assets[*].name' 2>/dev/null)"
+    [ -n "$_names" ] || return 0
+    if have gunzip; then _gunzip="gunzip -c"; else _gunzip="gzip -dc"; fi
+
+    mkdir -p "$MIHOMO_DIR/ruleset" 2>/dev/null || true
+    _stage="$(mktemp -d "${TMPDIR:-/tmp}/f50pro-assets.XXXXXX" 2>/dev/null)" || return 1
+
+    for _name in $_names; do
+        case "$_name" in ''|*[!A-Za-z0-9._-]*) log "asset_name_invalid"; continue ;; esac
+        _jfa() { jsonfilter -i "$_ap" -e "@.assets[@.name='$_name'].$1" 2>/dev/null | head -1; }
+        _kind="$(_jfa kind)"
+        _rev="$(_jfa rev)"
+        _sha="$(_jfa sha256)"
+        _apath="$(_jfa path)"
+        _target="$(asset_target "$_kind" "$_name")" || { log "asset_kind_unsupported:$_name"; continue; }
+        [ -n "$_apath" ] || { log "asset_path_missing:$_name"; continue; }
+
+        # 版本一致且文件在 → 跳过（15 分钟一次的常态路径）
+        if [ -f "$_target" ] && [ -n "$_rev" ] \
+           && [ "$(av_get "$_name" rev)" = "$_rev" ] \
+           && [ "$(av_get "$_name" sha256)" = "$_sha" ]; then
+            continue
+        fi
+
+        _ts="$(date +%s)"
+        _sig="$(hmac_hex "$_key" "$_dev
+$_ts
+$_apath")"
+        if ! fetch_one "${_base%/}$_apath" "$_stage/$_name.gz" "$_dev" "$_ts" "$_sig"; then
+            log "asset_fetch_failed:$_name"; continue
+        fi
+        if ! $_gunzip "$_stage/$_name.gz" > "$_stage/$_name.raw" 2>/dev/null; then
+            log "asset_gunzip_failed:$_name"; continue
+        fi
+        _got="$(sha256sum "$_stage/$_name.raw" 2>/dev/null | awk '{print $1}')"
+        if [ -n "$_sha" ] && [ "$_got" != "$_sha" ]; then
+            log "asset_sha_mismatch:$_name"; continue
+        fi
+
+        [ -f "$_target" ] && cp -f "$_target" "$_target.prev" 2>/dev/null
+        if ! mv -f "$_stage/$_name.raw" "$_target" 2>/dev/null; then
+            log "asset_apply_failed:$_name"; continue
+        fi
+        chmod 644 "$_target" 2>/dev/null || true
+        av_put "$_name" "${_rev:-0}" "$_got"
+        ASSETS_CHANGED=1
+        log "asset_updated:$_name:rev=${_rev:-?}:kind=$_kind"
+    done
+    rm -rf "$_stage"
+    return 0
+}
+
 # ---------------------------------------------------------------- 拉取
 
 do_fetch() {
@@ -230,12 +323,22 @@ $_sig_path")"
         rm -rf "$_tmp"; state_write error "signature_unavailable"; log "signature_unavailable"; return 1
     fi
 
+    ASSETS_CHANGED=0
     if ! render_payload "$_tmp/payload"; then
         rm -rf "$_tmp"; state_write error "render_failed"; log "render_failed"; return 1
     fi
+    # 资产是"尽力而为"：单个失败不影响已成功的配置，下一轮会重试（版本号未推进）
+    if ! sync_assets "$_tmp/payload"; then
+        log "assets_sync_failed"
+    fi
     rm -rf "$_tmp"
-    state_write ok ""
+
+    # 先 tick（可能拉起 mihomo），再按需热重载资产
     reload_uplink
+    if [ "$ASSETS_CHANGED" = "1" ] && [ "${F50PRO_UPLINK_NO_RELOAD:-0}" != "1" ] && [ -x "$UPLINK_BIN" ]; then
+        "$UPLINK_BIN" reload-assets >/dev/null 2>&1 || log "reload_assets_failed"
+    fi
+    state_write ok "assets_changed=$ASSETS_CHANGED"
     return 0
 }
 

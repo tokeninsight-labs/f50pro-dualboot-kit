@@ -39,8 +39,57 @@ MIHOMO_DIR="$CFG_DIR/mihomo"
 MIHOMO_CFG="$MIHOMO_DIR/config.yaml"
 MIHOMO_PID="$STATE_DIR/f50pro-uplink-mihomo.pid"
 MIHOMO_LOG="$STATE_DIR/f50pro-uplink-mihomo.log"
+MIHOMO_API="${F50PRO_UPLINK_MIHOMO_API:-127.0.0.1:9091}"   # 仅监听 loopback，供热重载 rule-provider
 
 log() { "$LOGGER" -t f50pro-uplink "$*" 2>/dev/null || true; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# mihomo 的 RESTful 控制口 secret（0600，只在本机回环使用）。
+# 存在即复用；生成失败则返回非 0 → 配置里不写 external-controller，热重载退化为重启。
+mihomo_api_secret() {
+    _s="$MIHOMO_DIR/.api.secret"
+    if [ -s "$_s" ]; then cat "$_s"; return 0; fi
+    mkdir -p "$MIHOMO_DIR" 2>/dev/null || return 1
+    _n="$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')"
+    [ -n "$_n" ] || return 1
+    printf '%s\n' "$_n" > "$_s" 2>/dev/null || return 1
+    chmod 600 "$_s" 2>/dev/null || true
+    cat "$_s"
+}
+
+# 热重载：provider 文件变了只需让 mihomo 重读配置（毫秒级，不断流）。
+mihomo_reload() {
+    mihomo_running || return 1
+    have curl || return 1
+    _sec="$(mihomo_api_secret 2>/dev/null)" || return 1
+    [ -n "$_sec" ] || return 1
+    _api="$(cfg UPLINK_MIHOMO_API "$MIHOMO_API")"
+    _body="{\"path\":\"$(printf '%s' "$MIHOMO_CFG" | sed 's/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g')\"}"
+    curl -fsS --max-time 8 -X PUT -H "Authorization: Bearer $_sec" \
+        -H 'Content-Type: application/json' -d "$_body" \
+        "http://$_api/configs?force=true" >/dev/null 2>&1
+}
+
+# 资产（rule-provider / geodata）落盘后应用：先热重载，失败或 geodata 变更则整体重启。
+mihomo_apply_assets() {
+    if ! mihomo_running; then
+        printf '{"ok":1,"applied":false,"reason":"not_running"}\n'
+        return 0
+    fi
+    if mihomo_reload; then
+        log "mihomo_reloaded"
+        printf '{"ok":1,"applied":true,"mode":"reload"}\n'
+        return 0
+    fi
+    log "mihomo_reload_failed_restart"
+    mihomo_stop
+    if ensure_mihomo; then
+        printf '{"ok":1,"applied":true,"mode":"restart"}\n'
+    else
+        printf '{"ok":0,"applied":false,"mode":"restart_failed"}\n'
+        return 1
+    fi
+}
 
 json_esc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/	/ /g'; }
 
@@ -226,6 +275,7 @@ write_mihomo_config() {   # 白名单分流配置（mode: rule，默认直连）
     _dom_dns="$(cfg UPLINK_DNS_DOMESTIC '223.5.5.5,119.29.29.29')"
     _over_dns="$(cfg UPLINK_DNS_OVERSEAS 'https://1.1.1.1/dns-query')"
     _provider="$MIHOMO_DIR/ruleset/f50-oversea.yaml"
+    _deny="$MIHOMO_DIR/ruleset/f50-deny.yaml"
     mkdir -p "$MIHOMO_DIR" 2>/dev/null || return 1
     _tmp="$MIHOMO_CFG.tmp"
     {
@@ -234,6 +284,11 @@ write_mihomo_config() {   # 白名单分流配置（mode: rule，默认直连）
         printf 'ipv6: false\n'
         printf 'allow-lan: false\n'
         printf 'mixed-port: 0\n'
+        _sec="$(mihomo_api_secret 2>/dev/null || true)"
+        if [ -n "$_sec" ]; then
+            printf 'external-controller: %s\n' "$(yaml_quote "$(cfg UPLINK_MIHOMO_API "$MIHOMO_API")")"
+            printf 'secret: %s\n' "$(yaml_quote "$_sec")"
+        fi
         printf 'proxies:\n'
         [ -n "$_wan" ] && {
             printf '  - name: wan\n    type: direct\n    interface-name: %s\n' "$(yaml_quote "$_wan")"
@@ -281,14 +336,24 @@ write_mihomo_config() {   # 白名单分流配置（mode: rule，默认直连）
         printf '  stack: gvisor\n'
         printf '  auto-route: false\n'
         printf '  auto-detect-interface: false\n'
-        if [ -f "$_provider" ]; then
+        if [ -f "$_deny" ] || [ -f "$_provider" ]; then
             printf 'rule-providers:\n'
-            printf '  f50-oversea:\n'
-            printf '    type: file\n'
-            printf '    behavior: domain\n'
-            printf '    path: %s\n' "$(yaml_quote "$_provider")"
+            # deny 在前：命中即不走专线（回直连），不是 REJECT
+            [ -f "$_deny" ] && {
+                printf '  f50-deny:\n'
+                printf '    type: file\n'
+                printf '    behavior: domain\n'
+                printf '    path: %s\n' "$(yaml_quote "$_deny")"
+            }
+            [ -f "$_provider" ] && {
+                printf '  f50-oversea:\n'
+                printf '    type: file\n'
+                printf '    behavior: domain\n'
+                printf '    path: %s\n' "$(yaml_quote "$_provider")"
+            }
         fi
         printf 'rules:\n'
+        [ -f "$_deny" ] && printf '  - RULE-SET,f50-deny,wan\n'
         [ -f "$_provider" ] && printf '  - RULE-SET,f50-oversea,%s\n' "$_ov"
         geodata_ready && printf '  - GEOSITE,geolocation-!cn,%s\n' "$_ov"
         printf '  - GEOIP,!CN,%s,no-resolve\n' "$_ov"
@@ -550,6 +615,9 @@ case "${1:-}" in
     reload)
         tick
         printf '{"ok":1,"reloaded":true}\n' ;;
+    reload-assets)
+        # 资产更新后调用：热重载 provider，必要时重启（geodata 变更）
+        mihomo_apply_assets || exit 1 ;;
     exits)
         _sup=false; _first=1
         exits_present && _sup=true

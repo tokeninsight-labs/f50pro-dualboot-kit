@@ -117,6 +117,41 @@ f50pro-cfgpull.sh render f.json  # 只渲染本地 payload（排障）
   **永不覆盖** `enabled` 与 `selected_exit`。
 - `feature_allowed=0` 时状态机按直连处理（不建链、不启用 socks5），但配置文件保留。
 
+### 分流规则（mihomo 白名单，默认直连）
+
+管控对象是「**走 L2TP 专线**」的流量，不是「能不能上网」：直连能到的（国内站、可直连的海外站）
+不在管理范围，所以默认动作是 `wan`（直连），**不是 REJECT**。
+
+```yaml
+rules:
+  - RULE-SET,f50-deny,wan            # ① 例外：不许走专线 → 回直连
+  - RULE-SET,f50-oversea,<exit>      # ② 长尾补充：允许走专线
+  - GEOSITE,geolocation-!cn,<exit>   # ③ 基线：绝大多数海外站（无 GeoSite.dat 时跳过本行）
+  - GEOIP,!CN,<exit>,no-resolve      # ④ IP 兜底：游戏/App 直连 IP
+  - MATCH,wan                        # ⑤ 其余直连（国内）
+```
+
+- `<exit>`：选了 socks5 出口是 `exit`，否则是 `l2tp`（见 `overseas_name`）。
+- `f50-deny` / `f50-oversea` 是 **file 型 rule-provider**，由 cfgpull 从管理端资产写入；
+  文件不存在则对应 provider 与规则都不输出（老设备行为不变）。
+- 热重载走 mihomo 的 `external-controller`（`127.0.0.1:9091`，secret 在
+  `/etc/f50pro/uplink/mihomo/.api.secret`，0600）；不可用时 `reload-assets` 自动退化为重启。
+
+### 资产版本检查（rule-provider / geodata）
+
+payload 里的 `assets[]` 是**版本索引**（`name` / `kind` / `rev` / `sha256` / `size_gz` / `size_raw` / `path`）：
+
+| kind | 落点 | 生效方式 |
+|---|---|---|
+| `rule-provider` | `/etc/f50pro/uplink/mihomo/ruleset/<name>.yaml` | `reload-assets` → mihomo 热重载（毫秒级） |
+| `geodata` | `/etc/f50pro/uplink/mihomo/<name>`（`GeoSite.dat` / `Country.mmdb`） | 同上；失败则重启 mihomo（1–2s） |
+
+- **只下载 rev 或 sha256 变了的资产**（本地缓存 `/etc/f50pro/uplink/assets.versions`：
+  每行 `<name> <rev> <sha256>`）。
+- 下载的是 `.gz`，**校验解压后的 sha256**（与 `assets[].sha256` 比对）才落盘；替换前旧内容留 `.prev`。
+- 单个资产失败**不影响**已成功的配置：版本号不推进，下一轮（默认 900s）自动重试。
+- `geodata` 变更必须重启（mihomo 只在启动时加载），`rule-provider` 只热重载。
+
 ### 状态上报
 
 `f50pro-report.sh` 复用上面的 `CFGPULL_URL` / `CFGPULL_DEVICE_ID` / `device.key`，

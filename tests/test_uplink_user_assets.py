@@ -221,6 +221,55 @@ def test_tunnel_up_routes_through_tun_for_split(sandbox: dict[str, Path]) -> Non
     assert "route replace default dev f50tun0" in log
 
 
+def test_deny_rule_precedes_oversea_rule(sandbox: dict[str, Path]) -> None:
+    """deny 必须排在 oversea 之前：命中即回直连，不能被后面的 allow 抢走。"""
+    _add_mihomo_stub(sandbox)
+    _write_exits(sandbox, None)
+    ruleset = sandbox["cfg"] / "mihomo" / "ruleset"
+    ruleset.mkdir(parents=True, exist_ok=True)
+    (ruleset / "f50-deny.yaml").write_text("payload:\n  - '+.bad.example'\n")
+    (ruleset / "f50-oversea.yaml").write_text("payload:\n  - '+.google.com'\n")
+    (sandbox["cfg"] / "enabled").write_text("1\n")
+    _run_dataplane(sandbox, ["reload"])
+    cfg = (sandbox["cfg"] / "mihomo" / "config.yaml").read_text()
+    assert "  f50-deny:\n" in cfg and "  f50-oversea:\n" in cfg
+    assert "  - RULE-SET,f50-deny,wan\n" in cfg
+    deny_at = cfg.index("- RULE-SET,f50-deny,wan")
+    allow_at = cfg.index("- RULE-SET,f50-oversea,")
+    assert deny_at < allow_at, "deny 必须排在 oversea 前面"
+    assert "REJECT" not in cfg, "deny 的语义是回直连，不是 REJECT"
+    # 控制口只监听回环 + secret 落盘 0600（供热重载）
+    assert "external-controller: '127.0.0.1:9091'" in cfg
+    secret = (sandbox["cfg"] / "mihomo" / ".api.secret").read_text().strip()
+    assert secret and f"secret: '{secret}'" in cfg
+    assert oct((sandbox["cfg"] / "mihomo" / ".api.secret").stat().st_mode)[-3:] == "600"
+
+
+def test_no_deny_provider_is_backward_compatible(sandbox: dict[str, Path]) -> None:
+    """老设备没有 f50-deny.yaml：不写该 provider、不写该规则，行为与之前一致。"""
+    _add_mihomo_stub(sandbox)
+    _write_exits(sandbox, None)
+    ruleset = sandbox["cfg"] / "mihomo" / "ruleset"
+    ruleset.mkdir(parents=True, exist_ok=True)
+    (ruleset / "f50-oversea.yaml").write_text("payload:\n  - '+.google.com'\n")
+    (sandbox["cfg"] / "enabled").write_text("1\n")
+    _run_dataplane(sandbox, ["reload"])
+    cfg = (sandbox["cfg"] / "mihomo" / "config.yaml").read_text()
+    assert "f50-deny" not in cfg
+    assert "- RULE-SET,f50-oversea," in cfg
+
+
+def test_reload_assets_falls_back_to_restart(sandbox: dict[str, Path]) -> None:
+    """控制口不可用时 reload-assets 必须自己重启，而不是静默成功。"""
+    _add_mihomo_stub(sandbox)
+    _write_exits(sandbox, None)
+    (sandbox["cfg"] / "enabled").write_text("1\n")
+    _run_dataplane(sandbox, ["reload"])
+    out = _run_dataplane(sandbox, ["reload-assets"])
+    assert out["ok"] == 1 and out["applied"] is True
+    assert out["mode"] in ("reload", "restart")
+
+
 def test_enable_disable_writes_flag(sandbox: dict[str, Path]) -> None:
     out = _run_uplink(sandbox, ["enable"])
     assert out["accepted"] is True and out["enabled"] is True
@@ -522,6 +571,16 @@ def emit(v):
     else:
         print(v)
 
+m = re.fullmatch(r"@\.([\w.]+)\[@\.[\w]+='([^']*)'\]\.(\w+)", expr)
+if m:
+    path, want, field = m.groups()
+    cur = doc
+    for part in path.split('.'):
+        cur = cur.get(part) if isinstance(cur, dict) else None
+    for e in cur or []:
+        if str(e.get('id') or e.get('name')) == want:
+            emit(e.get(field))
+    sys.exit(0)
 m = re.fullmatch(r"@\.exits\[@\.id='([^']*)'\]\.(\w+)", expr)
 if m:
     want, field = m.groups()
@@ -580,6 +639,114 @@ def _run_cfgpull(sandbox: dict[str, Path], *args: str, env_extra: dict | None = 
     if env_extra:
         env.update(env_extra)
     return subprocess.run(["sh", str(CFGPULL_SH), *args], capture_output=True, text=True, env=env)
+
+
+def _serve_assets(payload: dict, assets: dict[str, tuple[int, bytes]]) -> tuple[str, list[str]]:
+    """起一个最小 HTTP 服务：/uplink.json + /uplink.json.sig + /assets/<name>.gz。
+    assets: name -> (rev, raw)。返回 (base_url, 请求路径记录)。"""
+    import gzip, hashlib, threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    hits: list[str] = []
+    sig = b"unsigned"
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):  # 静音
+            pass
+
+        def do_GET(self):
+            hits.append(self.path)
+            name = self.path.rsplit("/", 1)[-1]
+            if self.path.endswith("/uplink.json"):
+                return self._send(200, json.dumps(payload).encode())
+            if self.path.endswith("/uplink.json.sig"):
+                return self._send(200, sig)
+            for n, (_rev, raw) in assets.items():
+                if name == f"{n}.gz":
+                    return self._send(200, gzip.compress(raw))
+            return self._send(404, b"")
+
+        def _send(self, code: int, data: bytes):
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{srv.server_address[1]}", hits
+
+
+def _asset_payload(assets: list[dict]) -> dict:
+    p = dict(CFGPULL_PAYLOAD)
+    p["assets"] = assets
+    return p
+
+
+def test_cfgpull_syncs_assets_and_skips_unchanged(tmp_path: Path) -> None:
+    """版本检查：rev+sha 未变不重复下载；变了才下载、校验解压后 sha、留 .prev。"""
+    import hashlib
+
+    raw_v1 = b"payload:\n  - '+.bad.example'\n"
+    sha_v1 = hashlib.sha256(raw_v1).hexdigest()
+    assets = {"f50-deny": (3, raw_v1)}
+    payload = _asset_payload([{
+        "name": "f50-deny", "kind": "rule-provider", "rev": 3, "sha256": sha_v1,
+        "size_gz": 0, "size_raw": len(raw_v1), "path": "/assets/f50-deny.gz",
+    }])
+    base, hits = _serve_assets(payload, assets)
+
+    sandbox = _cfgpull_sandbox(tmp_path, payload)
+    (sandbox["cfg"] / "cfgpull.conf").write_text(
+        f"CFGPULL_URL={base}\nCFGPULL_DEVICE_ID=dev1\nCFGPULL_ALLOW_UNSIGNED=1\n"
+        f"CFGPULL_INTERVAL=900\n"
+    )
+    (sandbox["cfg"] / "device.key").write_text("00" * 32 + "\n")
+
+    r = _run_cfgpull(sandbox, "fetch")
+    assert r.returncode == 0, r.stderr
+    target = sandbox["cfg"] / "mihomo" / "ruleset" / "f50-deny.yaml"
+    assert target.read_text() == raw_v1.decode()
+    assert (sandbox["cfg"] / "assets.versions").read_text().split() == ["f50-deny", "3", sha_v1]
+    downloads = [h for h in hits if h.endswith(".gz")]
+    assert downloads == ["/assets/f50-deny.gz"], hits
+
+    # 第二轮：本地 rev/sha 与 payload 一致 → 不再下载
+    hits.clear()
+    r = _run_cfgpull(sandbox, "fetch")
+    assert r.returncode == 0, r.stderr
+    assert [h for h in hits if h.endswith(".gz")] == []
+
+    # 第三轮：发布新 rev → 下载、内容替换、旧内容留 .prev
+    raw_v2 = b"payload:\n  - '+.worse.example'\n"
+    sha_v2 = hashlib.sha256(raw_v2).hexdigest()
+    assets["f50-deny"] = (4, raw_v2)
+    payload["assets"][0].update(rev=4, sha256=sha_v2)
+    hits.clear()
+    r = _run_cfgpull(sandbox, "fetch")
+    assert r.returncode == 0, r.stderr
+    assert target.read_text() == raw_v2.decode()
+    assert (target.parent / "f50-deny.yaml.prev").read_text() == raw_v1.decode()
+    assert (sandbox["cfg"] / "assets.versions").read_text().split()[1] == "4"
+
+
+def test_cfgpull_rejects_sha_mismatch(tmp_path: Path) -> None:
+    """解压后 sha256 对不上 → 不落盘、不推进版本（下一轮重试）。"""
+    raw = b"payload:\n  - '+.bad.example'\n"
+    payload = _asset_payload([{
+        "name": "f50-deny", "kind": "rule-provider", "rev": 3, "sha256": "deadbeef",
+        "size_gz": 0, "size_raw": len(raw), "path": "/assets/f50-deny.gz",
+    }])
+    base, _ = _serve_assets(payload, {"f50-deny": (3, raw)})
+    sandbox = _cfgpull_sandbox(tmp_path, payload)
+    (sandbox["cfg"] / "cfgpull.conf").write_text(
+        f"CFGPULL_URL={base}\nCFGPULL_DEVICE_ID=dev1\nCFGPULL_ALLOW_UNSIGNED=1\n"
+    )
+    (sandbox["cfg"] / "device.key").write_text("00" * 32 + "\n")
+    r = _run_cfgpull(sandbox, "fetch")
+    assert r.returncode == 0, r.stderr
+    assert not (sandbox["cfg"] / "mihomo" / "ruleset" / "f50-deny.yaml").exists()
+    assert not (sandbox["cfg"] / "assets.versions").exists()
 
 
 def test_cfgpull_render_writes_config_exits_and_rules(tmp_path: Path) -> None:
