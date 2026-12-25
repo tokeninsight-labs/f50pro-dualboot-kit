@@ -71,8 +71,6 @@ noccp
 noauth
 mtu $_mtu
 mru $_mtu
-lock
-connect-delay 5000
 name $_user
 EOF
     chmod 600 /etc/ppp/options.f50pro 2>/dev/null || true
@@ -83,7 +81,14 @@ EOF
     mv "$_tmp" /etc/ppp/chap-secrets
 
     # --- xl2tpd（LAC 角色） ---
-    cat > /var/etc/xl2tpd-f50pro.conf <<EOF
+    # 注意：这个 openwrt 包的 /etc/config/xl2tp 默认 use_legacy_config=1，
+    # init 脚本因此固定读 /etc/xl2tpd/xl2tpd.conf（实机验证：写 /var/etc 里根本不生效）。
+    _l2tp_conf="/etc/xl2tpd/xl2tpd.conf"
+    mkdir -p /etc/xl2tpd 2>/dev/null || true
+    if [ -f "$_l2tp_conf" ] && [ ! -f "${_l2tp_conf}.f50pro-orig" ]; then
+        cp -p "$_l2tp_conf" "${_l2tp_conf}.f50pro-orig" 2>/dev/null || true
+    fi
+    cat > "$_l2tp_conf" <<EOF
 [global]
 port = 1701
 access control = no
@@ -96,9 +101,9 @@ pppoptfile = /etc/ppp/options.f50pro
 length bit = yes
 redial = yes
 redial timeout = 15
-max redials = 0
+max redials = 10
 EOF
-    chmod 600 /var/etc/xl2tpd-f50pro.conf 2>/dev/null || true
+    chmod 600 "$_l2tp_conf" 2>/dev/null || true
 
     # --- 可选：IPsec 保护（L2TP over IPsec，PSK + transport 模式） ---
     if [ "$(cfg UPLINK_IPSEC_ENABLE 0)" = "1" ]; then
@@ -127,9 +132,15 @@ secrets {
 }
 EOF
         chmod 600 /etc/swanctl/conf.d/f50pro-l2tp.conf 2>/dev/null || true
-        swanctl --load-all >/dev/null 2>&1 || true
-        /etc/init.d/ipsec restart >/dev/null 2>&1 || true
+        # 这个 BSP 的服务是 /etc/init.d/swanctl（strongswan 6）；ipsec 服务已废弃且不会拉起 charon
+        if [ -x /etc/init.d/swanctl ]; then
+            /etc/init.d/swanctl restart >/dev/null 2>&1 || true
+        else
+            /etc/init.d/ipsec restart >/dev/null 2>&1 || true
+        fi
         sleep 2
+        swanctl --load-all >/dev/null 2>&1 || true
+        sleep 1
     fi
 
     # --- 启动 xl2tpd 并发起 LAC 连接 ---
@@ -137,10 +148,18 @@ EOF
     have xl2tpd-control || { printf 'error:xl2tpd_control_missing'; return 0; }
 
     # 清理旧会话后重建
-    xl2tpd-control disconnect f50pro >/dev/null 2>&1 || true
-    xl2tpd-control remove f50pro >/dev/null 2>&1 || true
-    xl2tpd-control add f50pro >/dev/null 2>&1 || true
-    xl2tpd-control connect f50pro >/dev/null 2>&1 || true
+    _ctl="${F50PRO_XL2TP_CTL:-/var/run/xl2tpd/l2tp-control}"
+    xl2tpd-control -c "$_ctl" disconnect-lac f50pro >/dev/null 2>&1 || true
+    xl2tpd-control -c "$_ctl" remove-lac f50pro >/dev/null 2>&1 || true
+    # 1.3.18 的 add-lac 需要带参数（参考 /lib/netifd/proto/l2tp.sh）：
+    #   add-lac <name> pppoptfile=<file> lns=<server>
+    _add_out="$(xl2tpd-control -c "$_ctl" add-lac f50pro pppoptfile=/etc/ppp/options.f50pro lns="$_server" 2>&1)" || true
+    _con_out="$(xl2tpd-control -c "$_ctl" connect-lac f50pro 2>&1)" || true
+    case "$_add_out$_con_out" in
+        *error*|*Error*|*failed*|*Failed*)
+            printf 'error:l2tp_control:%s' "$(printf '%s' "$_add_out$_con_out" | tr '\n' ' ' | cut -c1-120)"
+            return 0 ;;
+    esac
 
     sleep 4
     tunnel_up && printf 'up' || printf 'started'
@@ -148,8 +167,9 @@ EOF
 
 do_down() {
     if have xl2tpd-control; then
-        xl2tpd-control disconnect f50pro >/dev/null 2>&1 || true
-        xl2tpd-control remove f50pro >/dev/null 2>&1 || true
+        _ctl="${F50PRO_XL2TP_CTL:-/var/run/xl2tpd/l2tp-control}"
+        xl2tpd-control -c "$_ctl" disconnect-lac f50pro >/dev/null 2>&1 || true
+        xl2tpd-control -c "$_ctl" remove-lac f50pro >/dev/null 2>&1 || true
     fi
     [ -x /etc/init.d/xl2tpd ] && /etc/init.d/xl2tpd stop >/dev/null 2>&1 || true
     if [ -f /etc/swanctl/conf.d/f50pro-l2tp.conf ] && have swanctl; then
