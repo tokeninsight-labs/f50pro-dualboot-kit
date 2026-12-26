@@ -5,7 +5,7 @@
 # 数据来源：
 #   - f50pro-uplink.sh status（enabled/state/mode/iface/error/当前出口）
 #   - /etc/f50pro/uplink/ 下的 config.env / .config.sha256 / exits.json /
-#     rules.dns / rules.ip / selected_exit
+#     selected_exit / assets.versions（已同步的资产版本）
 #
 # 用法：
 #   f50pro-report.sh           # 上报一次
@@ -141,16 +141,22 @@ do_report() {
 
     _exit_count="$(jsonfilter -i "$CFG_DIR/exits.json" -e '@.exits[*].id' 2>/dev/null | wc -l | tr -d ' ')"
     case "$_exit_count" in ''|*[!0-9]*) _exit_count=0 ;; esac
-    _dns_count="$(awk 'NF{n++} END{print n+0}' "$CFG_DIR/rules.dns" 2>/dev/null || echo 0)"
-    _ip_count="$(awk 'NF{n++} END{print n+0}' "$CFG_DIR/rules.ip" 2>/dev/null || echo 0)"
+    # 与拉取器原子替换的版本清单取同一份快照。
+    _tmp="$(mktemp /tmp/f50pro-report.XXXXXX 2>/dev/null)" || return 1
+    _asset_count=0
+    _assets_sha=''
+    if [ -r "$CFG_DIR/assets.versions" ]; then
+        cat "$CFG_DIR/assets.versions" > "$_tmp" || { rm -f "$_tmp"; return 1; }
+        _asset_count="$(awk 'NF{n++} END{print n+0}' "$_tmp")"
+        _assets_sha="$(sha256sum "$_tmp" | awk '{print $1}')"
+    fi
 
     _uptime="$(cut -d. -f1 /proc/uptime 2>/dev/null || printf '0')"
     case "$_uptime" in ''|*[!0-9]*) _uptime=0 ;; esac
     _ver="$(conf_get F50PRO_CLIENT_VERSION)"
 
-    _tmp="$(mktemp /tmp/f50pro-report.XXXXXX 2>/dev/null)" || return 1
     cat > "$_tmp" <<EOF
-{"state":"$(json_esc "$_state")","error":"$(json_esc "$_error")","mode":"$(json_esc "$_mode")","iface":"$(json_esc "$_iface")","enabled":$_enabled,"feature_allowed":$_allowed,"config_sha256":"$(json_esc "$_sha")","config_age_sec":$_age,"selected_exit_id":"$(json_esc "$_sel")","exit_count":$_exit_count,"rules_dns_count":$_dns_count,"rules_ip_count":$_ip_count,"client_version":"$(json_esc "$_ver")","uptime_sec":$_uptime}
+{"state":"$(json_esc "$_state")","error":"$(json_esc "$_error")","mode":"$(json_esc "$_mode")","iface":"$(json_esc "$_iface")","enabled":$_enabled,"feature_allowed":$_allowed,"config_sha256":"$(json_esc "$_sha")","config_age_sec":$_age,"selected_exit_id":"$(json_esc "$_sel")","exit_count":$_exit_count,"asset_count":$_asset_count,"assets_sha256":"$_assets_sha","client_version":"$(json_esc "$_ver")","uptime_sec":$_uptime}
 EOF
 
     _path="/v1/device/$_dev/status"

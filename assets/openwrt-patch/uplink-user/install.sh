@@ -11,7 +11,7 @@
 # 落点（与同目录 README.md 的落点表一致）：
 #   /usr/libexec/rpcd/f50pro-uplink          rpcd exec 插件
 #   /usr/libexec/rpcd/f50pro-sim
-#   /usr/libexec/f50pro-uplink.sh            状态机/路由/kill-switch
+#   /usr/libexec/f50pro-uplink.sh            状态机与策略路由
 #   /usr/libexec/f50pro-uplink-connector.sh  隧道连接器
 #   /etc/init.d/f50pro-uplink                procd supervisor
 #   /usr/share/rpcd/acl.d/f50pro-user.json   ACL 组
@@ -80,7 +80,21 @@ else
     echo "    （未提供 --user-password，跳过密码设置）"
 fi
 
-say "6/6 rpcd 登录映射 + 启动服务"
+say "6/6 LAN 分流转发、rpcd 登录映射与服务"
+# TUN 不属于 WAN 区域。仅允许 LAN 主动转发到专用 IPv4 TUN。
+run uci set firewall.f50tun=zone
+run uci set firewall.f50tun.name=f50tun
+run uci set firewall.f50tun.family=ipv4
+run uci set firewall.f50tun.device=f50tun0
+run uci set firewall.f50tun.input=REJECT
+run uci set firewall.f50tun.output=ACCEPT
+run uci set firewall.f50tun.forward=REJECT
+run uci set firewall.f50lan_tun=forwarding
+run uci set firewall.f50lan_tun.src=lan
+run uci set firewall.f50lan_tun.dest=f50tun
+run uci commit firewall
+run /etc/init.d/firewall reload
+
 if [ "$DRY" = "1" ]; then
     echo "  [dry] uci 写入 rpcd 登录段（$USER_NAME → ACL 组 f50pro-user）并 reload"
 else

@@ -43,6 +43,7 @@ from provision_android import provision_android
 from provision_openwrt import (
     VALID_USB_NET_MODES,
     _assert_openwrt_updater_pubkey_ready,
+    add_cfgpull_arguments,
     provision_openwrt,
     validate_openwrt_wifi_password,
 )
@@ -883,6 +884,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ow.add_argument("--admin-http-port", type=int, help="Move the admin UI (LuCI) to this port")
     p_ow.add_argument("--l2tp-pkg-dir", type=Path, help="Local dir with xl2tpd/pppol2tp .apk files")
 
+    add_cfgpull_arguments(p_ow)
+
     p_an = sub.add_parser("provision-android", help="Provision Magisk + UFI-TOOLS on Android _a")
     p_an.add_argument("--plan", type=Path, required=True)
     p_an.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS_DIR)
@@ -1215,6 +1218,13 @@ def main(argv: list[str] | None = None) -> int:
             skip_openwrt_updater=bool(getattr(args, "skip_openwrt_updater", False)),
             user_page_root=getattr(args, "user_page_root", None),
             admin_http_port=getattr(args, "admin_http_port", None),
+            device_code=args.device_code,
+            cfg_url=args.cfg_url,
+            cfg_device_key_file=args.cfg_device_key_file,
+            cfg_pubkey_file=args.cfg_pubkey_file,
+            cfg_interval=args.cfg_interval,
+            geodata_dir=args.geodata_dir,
+            base_whitelist_file=args.base_whitelist_file,
             l2tp_pkg_dir=getattr(args, "l2tp_pkg_dir", None),
             ssh_host_key_sha256=getattr(args, "ssh_host_key_sha256", None),
         )

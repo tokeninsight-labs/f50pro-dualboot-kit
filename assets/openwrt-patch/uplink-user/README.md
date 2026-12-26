@@ -9,7 +9,7 @@
 | `f50pro-uplink.sh` | `/usr/libexec/f50pro-uplink.sh` | **状态机 + 路由 + kill-switch**（唯一权威） |
 | `f50pro-uplink-connector.sh` | `/usr/libexec/f50pro-uplink-connector.sh` | 隧道连接器（L2TP：xl2tpd + ppp，可选 strongswan） |
 | `f50pro-cfgpull.sh` | `/usr/libexec/f50pro-cfgpull.sh` | 拉取签名配置并渲染 `config.env` / `exits.json` / 规则（不影响用户开关与已选出口） |
-| `f50pro-cfgpull.init` | `/etc/init.d/f50pro-cfgpull` | 定时拉取（默认 2 小时；未配置时待机） |
+| `f50pro-cfgpull.init` | `/etc/init.d/f50pro-cfgpull` | 定时拉取（默认 900s + 抖动；未配置时待机） |
 | `f50pro-report.sh` | `/usr/libexec/f50pro-report.sh` | 上报运行状态（链路/当前出口/配置指纹/规则数），**不含凭据** |
 | `f50pro-report.init` | `/etc/init.d/f50pro-report` | 定时上报（默认 5 分钟） |
 | `f50pro-uplink.init` | `/etc/init.d/f50pro-uplink` | procd supervisor（每 3 s tick） |
@@ -60,17 +60,13 @@
 **不授予**：`uci` 写 `network/dhcp/firewall`、任何 `openclash`/`strongswan`/`xl2tpd` 配置、
 `file`、`f50pro-uplink.reload|diag`、修改密码。默认拒绝，新增能力按方法逐个放开。
 
-## 状态机与 kill-switch
+## 状态机与 IPv4 分流
 
-```
-未开启          → 恢复 WAN 默认路由（直连）
-已开启 + 隧道up → 默认路由指向 ppp0
-已开启 + 未就绪 → default blackhole（断网，不回落直连）
-已开启 + 无配置 → state=error reason=not_configured（同样断网）
-```
-
-路由快照存 `/tmp/run/f50pro-uplink.wan`（切换前记录 WAN 的 `via`/`dev`），保证能恢复直连。
-**kill-switch 只在这一处实现**，别处不要再改默认路由。
+- 用户关闭或服务端禁用时移除策略，全部直连。主路由表始终由系统管理，保留 WAN 建链和管理通信。
+- 开启时，`br-lan` 转发流量由优先级 10502 查表 205 进入 `f50tun0`。普通流量经 WAN 直连。
+- `l2tp` 与 `exit` 都绑定 `UPLINK_TUNNEL_IFACE`，并以 `routing-mark: 3920` 由优先级 10501 查表 206。SOCKS5 连接也必须经 PPP。代理不支持 UDP ASSOCIATE 时对应请求失败。
+- 两张表均预置低优先级 unreachable 路由。PPP 断线后普通直连继续工作，专线请求失败。分流进程退出时暂停未分类 LAN 转发，防止漏到主表。
+- 部署需支持 `ip -4 rule`、保留上述表号、标记与优先级，安装器为默认接口 `f50tun0` 配置 `lan` → `f50tun` 单向转发。自定义 TUN 名时应同步修改防火墙设备名。`state=up` 表示分流就绪，同时检查 `error` 判断专线状态。
 
 ## 配置
 
@@ -79,7 +75,6 @@
 ```sh
 UPLINK_CONNECTOR=l2tp
 UPLINK_TUNNEL_IFACE=ppp0
-UPLINK_PROBE_IP=1.1.1.1
 UPLINK_L2TP_SERVER=
 UPLINK_L2TP_USER=
 UPLINK_L2TP_PASS=
@@ -101,21 +96,69 @@ UPLINK_IPSEC_PSK=
 /etc/f50pro/uplink/cfgpull.conf    # 0600
   CFGPULL_URL=https://admin.example.com
   CFGPULL_DEVICE_ID=645R4678
-  CFGPULL_INTERVAL=7200
+  CFGPULL_INTERVAL=900
 /etc/f50pro/uplink/device.key      # 每台设备自己的 HMAC 密钥（64 hex，刷机时写入）
 /etc/f50pro/uplink/pubkey.usign    # usign 公钥
 ```
+
+`scripts/kit.py provision-openwrt` 和独立配网脚本共用 `--device-code`、`--cfg-url`、
+`--cfg-device-key-file`、`--cfg-pubkey-file`、`--cfg-interval`、`--geodata-dir` 和 `--base-whitelist-file`。
+首次启用拉取时须提供对应的两行 usign 配置公钥。省略公钥会保留已有文件，固件更新密钥独立管理。
 
 ```sh
 f50pro-cfgpull.sh            # 拉一次
 f50pro-cfgpull.sh render f.json  # 只渲染本地 payload（排障）
 ```
 
+- 启动立即检查，默认每 900 秒加 0–60 秒抖动。失败后按 60、180、540、900 秒退避并加抖动，成功后恢复正常周期。
+- curl 在已验签、应用和重载完成后缓存 `etag`。下轮本地校验通过时发送 `If-None-Match`，收到 304 即结束。200 响应的强 ETag 为原始配置 SHA-256 前 32 个十六进制字符加双引号。仅有 uclient-fetch 或 wget 时每轮拉取配置及签名，资产仍按需下载。
+- `config_version` 保存已应用的配置版本，`assets.versions` 保存实际资产版本。旧载荷缺版本时仍验签，不缓存 ETag。
 - 请求签名覆盖 `设备号\n时间戳\n路径`；用 `openssl` 计算，每台设备独立密钥。
 - 响应用 `usign -V` 验签；失败或缺少公钥时**默认拒绝写入**（调试可 `CFGPULL_ALLOW_UNSIGNED=1`）。
-- 渲染是原子的（staging → mv），只写 `config.env` / `exits.json` / `rules.dns` / `rules.ip`；
+- 渲染是原子的（staging → mv），只写 `config.env` / `exits.json`（访问规则走下面的资产，不再落成 `rules.dns`）；
   **永不覆盖** `enabled` 与 `selected_exit`。
 - `feature_allowed=0` 时状态机按直连处理（不建链、不启用 socks5），但配置文件保留。
+
+### 分流规则（mihomo 白名单，默认直连）
+
+管控对象是「**走 L2TP 专线**」的流量，不是「能不能上网」：直连能到的（国内站、可直连的海外站）
+不在管理范围，所以默认动作是 `wan`（直连），**不是 REJECT**。
+
+```yaml
+rules:
+  - RULE-SET,uplink-deny,wan         # ① 例外：不许走专线 → 回直连
+  - RULE-SET,uplink-deny-ipcidr,wan
+  - RULE-SET,uplink-allow,<exit>     # ② 长尾补充：允许走专线
+  - RULE-SET,uplink-allow-ipcidr,<exit>
+  - GEOSITE,geolocation-!cn,<exit>   # ③ 基线：绝大多数海外站（无 GeoSite.dat 时跳过本行）
+  - GEOIP,!CN,<exit>,no-resolve      # ④ 依赖地址库实际标签，指定网段请用 CIDR
+  - MATCH,wan                        # ⑤ 其余直连
+```
+
+- `<exit>`：选了 socks5 出口是 `exit`，否则是 `l2tp`。非空池内选择失效时使用 `REJECT`，禁止自动改走裸 PPP。
+- `uplink-deny` / `uplink-allow` 是 **file 型 rule-provider**，由 cfgpull 从管理端资产写入；
+  文件名由资产的 `role` 决定（`allow` → `uplink-allow.yaml`，`deny` → `uplink-deny.yaml`），
+  **设备不靠资产名猜用途**；文件不存在则对应 provider 与规则都不输出（老设备行为不变）。
+- 域名使用 `allow` 和 `deny`。网段使用 `allow-ipcidr` 和 `deny-ipcidr`，对应 `behavior: ipcidr`。每个角色只接收一个文件。
+- 显式 `assets` 数组撤销缺席的受管规则，空数组撤销全部受管规则。缺少该字段时保留旧规则。配网基线首次被接管前保留。
+- `engine` 不是 `mihomo` 的资产会被跳过（未来同平台可能有 sing-box 等引擎）。
+- 热重载走 mihomo 的 `external-controller`（`127.0.0.1:9091`，secret 在
+  `/etc/f50pro/uplink/mihomo/.api.secret`，0600）；不可用时 `reload-assets` 自动退化为重启。
+
+### 资产版本检查（rule-provider / geodata）
+
+payload 里的 `assets[]` 是**版本索引**（`name` / `kind` / `rev` / `sha256` / `size_gz` / `size_raw` / `path`）：
+
+| kind | 落点 | 生效方式 |
+|---|---|---|
+| `rule-provider` | `/etc/f50pro/uplink/mihomo/ruleset/uplink-<role>.yaml` | `reload-assets` → mihomo 热重载（毫秒级） |
+| `geodata` | `/etc/f50pro/uplink/mihomo/<name>`（`GeoSite.dat` / `Country.mmdb`） | 重启运行中的 mihomo |
+
+- **只下载缺失、损坏或 rev、sha256 变化的资产**（本地缓存 `/etc/f50pro/uplink/assets.versions`：
+  每行 `<name> <rev> <sha256>`）。
+- 下载的是 `.gz`，**校验解压后的 sha256**（与 `assets[].sha256` 比对）才落盘；替换前旧内容留 `.prev`。
+- 单个资产失败时保留可用旧版和已成功的配置，不提交 ETag。重载失败会保留 `.reload-pending`，下轮重试重载。
+- `geodata` 变更必须重启（mihomo 只在启动时加载），`rule-provider` 只热重载。
 
 ### 状态上报
 
@@ -124,7 +167,8 @@ f50pro-cfgpull.sh render f.json  # 只渲染本地 payload（排障）
 `/v1/device/{device_id}/status`（同样 HMAC 签名，覆盖路径）。
 
 可选的 `REPORT_INTERVAL`（默认 300 秒）与 `F50PRO_CLIENT_VERSION` 写在 `cfgpull.conf` 里。
-后台「设备 → 状态」可以看到在线/离线、链路状态、当前出口、规则数与配置是否同步。
+`asset_count` 与 `assets_sha256` 来自同一份 `assets.versions` 快照。每行按下发顺序记录 `name rev sha256`，以 LF 结尾。
+下载失败时保留校验通过的旧版本，缺失文件不计数。服务端可独立核对配置指纹和资产版本。
 
 ## 安装
 

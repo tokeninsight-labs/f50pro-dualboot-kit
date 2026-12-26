@@ -1,5 +1,5 @@
 #!/bin/sh /etc/rc.common
-# 配置拉取服务：启动后拉一次，之后每 CFGPULL_INTERVAL 秒拉一次（默认 2 小时）。
+# 配置拉取服务：启动后拉一次，之后每 CFGPULL_INTERVAL 秒拉一次（默认 900s，含 0–60s 抖动）。
 # 未配置 /etc/f50pro/uplink/cfgpull.conf 时脚本会安静地待机，不影响其它服务。
 START=96
 STOP=10

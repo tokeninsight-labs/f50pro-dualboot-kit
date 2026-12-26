@@ -10,12 +10,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -107,7 +109,7 @@ def test_sim_rpcd_exposes_contract_methods() -> None:
 
 # ---------------------------------------------------------------- 4) 状态机
 @pytest.fixture()
-def sandbox(tmp_path: Path) -> dict[str, Path]:
+def sandbox(tmp_path: Path) -> Iterator[dict[str, Path]]:
     """造一套假命令（ip/ping/logger/ubus），用真实脚本跑状态机。"""
     bindir = tmp_path / "bin"
     state = tmp_path / "state"
@@ -127,6 +129,8 @@ def sandbox(tmp_path: Path) -> dict[str, Path]:
         "def emit(v):\n"
         "    if v is None: return\n"
         "    print('true' if v is True else ('false' if v is False else v))\n"
+        "if path == '@.exits':\n"
+        "    print(json.dumps(doc['exits'])); sys.exit(0)\n"
         "if path == '@.selected':\n"
         "    emit(doc.get('selected')); sys.exit(0)\n"
         "if path == '@.id':\n"
@@ -147,6 +151,9 @@ def sandbox(tmp_path: Path) -> dict[str, Path]:
         "#!/bin/sh\n"
         'echo "ip $*" >> "$IPLOG"\n'
         'case "$*" in\n'
+        '  "-4 rule show") cat "$IPLOG.rules" 2>/dev/null ;;\n'
+        '  "-4 rule add pref "*) echo "$5: from all $6 $7 lookup $9" >> "$IPLOG.rules" ;;\n'
+        '  "-4 addr show ppp7") [ -f "$IPLOG.up" ] && echo "inet 10.1.0.1/32" || exit 1 ;;\n'
         '  "-4 route show default") printf "default via 10.0.0.1 dev wwan0 proto dhcp\\n" ;;\n'
         '  "-4 addr show ppp0") [ -n "${STUB_TUNNEL_UP:-}" ] && printf "3: ppp0    inet 10.9.9.2/32 scope global ppp0\\n" || exit 1 ;;\n'
         '  *"-4 addr show "*) exit 1 ;;\n'
@@ -160,7 +167,13 @@ def sandbox(tmp_path: Path) -> dict[str, Path]:
     )
     for f in bindir.iterdir():
         f.chmod(0o755)
-    return {"bin": bindir, "state": state, "cfg": cfg, "tmp": tmp_path}
+    yield {"bin": bindir, "state": state, "cfg": cfg, "tmp": tmp_path}
+    pid = state / "f50pro-uplink-mihomo.pid"
+    if pid.exists():
+        try:
+            os.kill(int(pid.read_text()), 15)
+        except ProcessLookupError:
+            pass
 
 
 def _run_uplink(sandbox: dict[str, Path], args: list[str], *,
@@ -187,32 +200,93 @@ def test_state_disabled_restores_direct_route(sandbox: dict[str, Path]) -> None:
     state = _run_uplink(sandbox, ["status"])
     assert state["enabled"] == 0 and state["state"] == "down"
     log = (sandbox["tmp"] / "ip.log").read_text()
-    # 直连：恢复 default via WAN
-    assert "route replace default via 10.0.0.1 dev wwan0" in log
+    assert "rule del pref 10502 iif br-lan lookup 205" in log
+    assert "route replace default" not in log
 
 
-def test_state_enabled_without_config_blocks_network(sandbox: dict[str, Path]) -> None:
+def test_enabled_without_any_exit_still_serves_domestic(sandbox: dict[str, Path]) -> None:
+    """白名单分流后：没有任何出口也要起 TUN（国内走直连、海外失败），不再整机 blackhole。"""
+    _add_mihomo_stub(sandbox)
+    _write_exits(sandbox, None)
     (sandbox["cfg"] / "enabled").write_text("1\n")
     (sandbox["cfg"] / "config.env").write_text("UPLINK_L2TP_SERVER=\n")
-    _run_uplink(sandbox, ["reload"])
-    state = _run_uplink(sandbox, ["status"])
-    assert state["enabled"] == 1
-    assert state["state"] == "error"
-    assert state["error"] == "not_configured"
+    _run_dataplane(sandbox, ["reload"])
+    state = _run_dataplane(sandbox, ["status"])
+    assert state["enabled"] == 1 and state["state"] == "up"
     log = (sandbox["tmp"] / "ip.log").read_text()
-    assert "route replace default blackhole" in log, "未就绪时必须断网（kill-switch）"
-    assert "via 10.0.0.1" not in log.split("blackhole")[-1], "不得回落直连"
+    assert "route replace default dev f50tun0 table 205 metric 10" in log
+    assert "blackhole" not in log, "不应再使用整机 blackhole"
 
 
-def test_state_enabled_and_tunnel_healthy_goes_up(sandbox: dict[str, Path]) -> None:
+def test_tunnel_up_routes_through_tun_for_split(sandbox: dict[str, Path]) -> None:
+    """L2TP 起来后入口仍是 TUN（分流在 mihomo 内部做），不是把默认路由直接指 ppp0。"""
+    _add_mihomo_stub(sandbox)
+    _write_exits(sandbox, None)
     (sandbox["cfg"] / "enabled").write_text("1\n")
     (sandbox["cfg"] / "config.env").write_text("UPLINK_L2TP_SERVER=1.2.3.4\n")
-    _run_uplink(sandbox, ["reload"], tunnel_up=True, ping_ok=True)
-    state = _run_uplink(sandbox, ["status"], tunnel_up=True, ping_ok=True)
+    _run_dataplane(sandbox, ["reload"], stub_tun=True)
+    state = _run_dataplane(sandbox, ["status"], stub_tun=True)
     assert state["enabled"] == 1 and state["state"] == "up"
-    assert state["iface"] == "ppp0"
+    assert state["iface"] == "f50tun0"
+    # 沙箱里没有真实连接器 → error 会带 missing_connector（表示海外不可用）；关键是国内路径仍在
+    assert state["error"] in ("", "missing_connector")
     log = (sandbox["tmp"] / "ip.log").read_text()
-    assert "route replace default dev ppp0" in log
+    assert "route replace default dev f50tun0 table 205 metric 10" in log
+
+
+def test_deny_rule_precedes_oversea_rule(sandbox: dict[str, Path]) -> None:
+    """deny 必须排在 oversea 之前：命中即回直连，不能被后面的 allow 抢走。"""
+    _add_mihomo_stub(sandbox)
+    _write_exits(sandbox, None)
+    ruleset = sandbox["cfg"] / "mihomo" / "ruleset"
+    ruleset.mkdir(parents=True, exist_ok=True)
+    for role in ("deny", "allow"):
+        (ruleset / f"uplink-{role}-ipcidr.yaml").write_text("payload:\n  - '192.0.2.0/24'\n")
+    (ruleset / "uplink-deny.yaml").write_text("payload:\n  - '+.bad.example'\n")
+    (ruleset / "uplink-allow.yaml").write_text("payload:\n  - '+.google.com'\n")
+    (sandbox["cfg"] / "enabled").write_text("1\n")
+    _run_dataplane(sandbox, ["reload"])
+    cfg = (sandbox["cfg"] / "mihomo" / "config.yaml").read_text()
+    assert "  uplink-deny:\n" in cfg and "  uplink-allow:\n" in cfg
+    assert "  - RULE-SET,uplink-deny,wan\n" in cfg
+    assert cfg.count("behavior: ipcidr") == 2
+    assert cfg.count("behavior: domain") == 2
+    assert cfg.index("RULE-SET,uplink-deny-ipcidr,wan") < cfg.index("RULE-SET,uplink-allow,")
+    assert "RULE-SET,uplink-allow-ipcidr,l2tp" in cfg
+    deny_at = cfg.index("- RULE-SET,uplink-deny,wan")
+    allow_at = cfg.index("- RULE-SET,uplink-allow,")
+    assert deny_at < allow_at, "deny 必须排在 oversea 前面"
+    assert "REJECT" not in cfg, "deny 的语义是回直连，不是 REJECT"
+    # 控制口只监听回环 + secret 落盘 0600（供热重载）
+    assert "external-controller: '127.0.0.1:9091'" in cfg
+    secret = (sandbox["cfg"] / "mihomo" / ".api.secret").read_text().strip()
+    assert secret and f"secret: '{secret}'" in cfg
+    assert oct((sandbox["cfg"] / "mihomo" / ".api.secret").stat().st_mode)[-3:] == "600"
+
+
+def test_no_deny_provider_is_backward_compatible(sandbox: dict[str, Path]) -> None:
+    """老设备没有 uplink-deny.yaml：不写该 provider、不写该规则，行为与之前一致。"""
+    _add_mihomo_stub(sandbox)
+    _write_exits(sandbox, None)
+    ruleset = sandbox["cfg"] / "mihomo" / "ruleset"
+    ruleset.mkdir(parents=True, exist_ok=True)
+    (ruleset / "uplink-allow.yaml").write_text("payload:\n  - '+.google.com'\n")
+    (sandbox["cfg"] / "enabled").write_text("1\n")
+    _run_dataplane(sandbox, ["reload"])
+    cfg = (sandbox["cfg"] / "mihomo" / "config.yaml").read_text()
+    assert "uplink-deny" not in cfg
+    assert "- RULE-SET,uplink-allow," in cfg
+
+
+def test_reload_assets_falls_back_to_restart(sandbox: dict[str, Path]) -> None:
+    """控制口不可用时 reload-assets 必须自己重启，而不是静默成功。"""
+    _add_mihomo_stub(sandbox)
+    _write_exits(sandbox, None)
+    (sandbox["cfg"] / "enabled").write_text("1\n")
+    _run_dataplane(sandbox, ["reload"])
+    out = _run_dataplane(sandbox, ["reload-assets"])
+    assert out["ok"] == 1 and out["applied"] is True
+    assert out["mode"] in ("reload", "restart")
 
 
 def test_enable_disable_writes_flag(sandbox: dict[str, Path]) -> None:
@@ -259,6 +333,10 @@ def test_installer_is_dry_run_safe() -> None:
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     assert "[dry]" in r.stdout
+    assert "firewall.f50tun.device=f50tun0" in r.stdout
+    assert "firewall.f50lan_tun.src=lan" in r.stdout
+    assert "firewall.f50lan_tun.dest=f50tun" in r.stdout
+    assert "firewall.f50tun.forward=REJECT" in r.stdout
     # dry-run 不得真的写文件
     assert "/etc/f50pro" not in "".join(
         p for p in r.stdout.splitlines() if not p.strip().startswith("[dry]") and not p.strip().startswith("==>")
@@ -344,6 +422,7 @@ def _add_mihomo_stub(sandbox: dict[str, Path]) -> Path:
     stub.write_text(
         "#!/bin/sh\n"
         'echo "$*" >> "$MIHOMOLOG"\n'
+        'echo "$$" > "$MIHOMOLOG.pid"\n'
         'cfg=$(printf "%s\\n" "$*" | sed -n "s/.*-f //p")\n'
         'cp "$cfg" "$MIHOMOLOG.cfg" 2>/dev/null || true\n'
         'trap \'rm -f "$FAKE_TUN_FILE"; exit 0\' TERM INT\n'
@@ -397,7 +476,7 @@ def test_mihomo_config_generated_from_selected_exit(sandbox: dict[str, Path]) ->
     assert "port: 1080" in cfg
     assert "username: 'u2'" in cfg and "password: 'p2'" in cfg
     assert "device: 'f50tun0'" in cfg
-    assert "auto-route: false" in cfg            # 路由由 kill-switch 独占
+    assert "auto-route: false" in cfg            # 路由由状态机管理
     assert oct((sandbox["cfg"] / "mihomo" / "config.yaml").stat().st_mode)[-3:] == "600"
 
 
@@ -410,8 +489,9 @@ def test_enabled_with_exit_starts_mihomo_and_routes_into_tun(sandbox: dict[str, 
     st = _run_dataplane(sandbox, ["status"])
     assert st["state"] == "up" and st["iface"] == "f50tun0"
     log = (sandbox["tmp"] / "ip.log").read_text()
-    assert "route replace default dev f50tun0" in log
+    assert "route replace default dev f50tun0 table 205 metric 10" in log
     assert "-d " in (sandbox["tmp"] / "mihomo.log").read_text()
+    assert (sandbox["state"] / "f50pro-uplink-mihomo.pid").read_text() == (sandbox["tmp"] / "mihomo.log.pid").read_text()
 
 
 def test_switch_exit_restarts_mihomo_with_new_config(sandbox: dict[str, Path]) -> None:
@@ -436,7 +516,9 @@ def test_disable_stops_mihomo_and_restores_direct(sandbox: dict[str, Path]) -> N
     st = _run_dataplane(sandbox, ["status"])
     assert st["enabled"] == 0 and st["state"] == "down"
     log = (sandbox["tmp"] / "ip.log").read_text()
-    assert "via 10.0.0.1" in log.split("dev f50tun0")[-1]
+    assert "rule del pref 10501 fwmark 0xf50 lookup 206" in log
+    assert "rule del pref 10502 iif br-lan lookup 205" in log
+    assert "route replace default via" not in log
 
 
 def test_without_exit_selection_falls_back_to_connector_path(sandbox: dict[str, Path]) -> None:
@@ -446,12 +528,12 @@ def test_without_exit_selection_falls_back_to_connector_path(sandbox: dict[str, 
     (sandbox["cfg"] / "config.env").write_text("UPLINK_L2TP_SERVER=\n")
     _run_dataplane(sandbox, ["reload"])
     st = _run_dataplane(sandbox, ["status"])
-    assert st["state"] == "error" and st["error"] == "not_configured"
-    assert not (sandbox["cfg"] / "mihomo" / "config.yaml").exists()
+    assert st["state"] == "up", "分流后即使没有出口，国内也应可用"
+    assert (sandbox["cfg"] / "mihomo" / "config.yaml").exists(), "应生成分流配置（MATCH,wan）"
 
 
 def test_conflicting_mihomo_instance_blocks_and_reports(sandbox: dict[str, Path]) -> None:
-    """设备上还有 OpenClash 的 mihomo 时，不得抢 TUN —— 直接断网并报 conflict:openclash。"""
+    """设备上还有 OpenClash 的 mihomo 时，不得抢 TUN —— 保留 LAN 保护并报 conflict:openclash。"""
     _add_mihomo_stub(sandbox)
     _write_exits(sandbox)
     (sandbox["cfg"] / "enabled").write_text("1\n")
@@ -474,7 +556,10 @@ def test_conflicting_mihomo_instance_blocks_and_reports(sandbox: dict[str, Path]
     st = json.loads(subprocess.run(["sh", str(UPLINK_SH), "status"], capture_output=True,
                                    text=True, env=env).stdout)
     assert st["state"] == "error" and st["error"] == "conflict:openclash"
-    assert "route replace default blackhole" in (sandbox["tmp"] / "ip.log").read_text()
+    log = (sandbox["tmp"] / "ip.log").read_text()
+    assert "route replace unreachable default table 205" in log
+    assert "rule del" not in log and "route replace default via" not in log
+    assert "blackhole" not in log
     assert not (sandbox["cfg"] / "mihomo" / "config.yaml").exists(), "冲突时不得启动自己的数据面"
 
 
@@ -514,6 +599,16 @@ def emit(v):
     else:
         print(v)
 
+m = re.fullmatch(r"@\.([\w.]+)\[@\.[\w]+='([^']*)'\]\.(\w+)", expr)
+if m:
+    path, want, field = m.groups()
+    cur = doc
+    for part in path.split('.'):
+        cur = cur.get(part) if isinstance(cur, dict) else None
+    for e in cur or []:
+        if str(e.get('id') or e.get('name')) == want:
+            emit(e.get(field))
+    sys.exit(0)
 m = re.fullmatch(r"@\.exits\[@\.id='([^']*)'\]\.(\w+)", expr)
 if m:
     want, field = m.groups()
@@ -574,6 +669,134 @@ def _run_cfgpull(sandbox: dict[str, Path], *args: str, env_extra: dict | None = 
     return subprocess.run(["sh", str(CFGPULL_SH), *args], capture_output=True, text=True, env=env)
 
 
+def _serve_assets(payload: dict, assets: dict[str, tuple[int, bytes]]) -> tuple[str, list[str]]:
+    """起一个最小 HTTP 服务：/uplink.json + /uplink.json.sig + /assets/<name>.gz。
+    assets: name -> (rev, raw)。返回 (base_url, 请求路径记录)。"""
+    import gzip, hashlib, threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    hits: list[str] = []
+    sig = b"unsigned"
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):  # 静音
+            pass
+
+        def do_GET(self):
+            hits.append(self.path)
+            name = self.path.rsplit("/", 1)[-1]
+            if self.path.endswith("/uplink.json"):
+                data = json.dumps(payload).encode()
+                etag = '"' + hashlib.sha256(data).hexdigest()[:32] + '"'
+                if self.headers.get("If-None-Match") == etag:
+                    return self._send(304, b"", etag)
+                return self._send(200, data, etag)
+            if self.path.endswith("/uplink.json.sig"):
+                return self._send(200, sig)
+            for n, (_rev, raw) in assets.items():
+                if name == f"{n}.gz":
+                    return self._send(200, gzip.compress(raw))
+            return self._send(404, b"")
+
+        def _send(self, code: int, data: bytes, etag: str = ""):
+            self.send_response(code)
+            if etag:
+                self.send_header("ETag", etag)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{srv.server_address[1]}", hits
+
+
+def _asset_payload(assets: list[dict]) -> dict:
+    p = dict(CFGPULL_PAYLOAD)
+    p["assets"] = assets
+    return p
+
+
+def test_cfgpull_syncs_assets_and_skips_unchanged(tmp_path: Path) -> None:
+    """版本检查：rev+sha 未变不重复下载；变了才下载、校验解压后 sha、留 .prev。"""
+    import hashlib
+
+    raw_v1 = b"payload:\n  - '+.bad.example'\n"
+    sha_v1 = hashlib.sha256(raw_v1).hexdigest()
+    assets = {"uplink-deny": (3, raw_v1)}
+    payload = _asset_payload([{
+        "name": "uplink-deny", "kind": "rule-provider", "role": "deny", "engine": "mihomo",
+        "rev": 3, "sha256": sha_v1,
+        "size_gz": 0, "size_raw": len(raw_v1), "path": "/assets/uplink-deny.gz",
+    }])
+    base, hits = _serve_assets(payload, assets)
+
+    sandbox = _cfgpull_sandbox(tmp_path, payload)
+    (sandbox["cfg"] / "cfgpull.conf").write_text(
+        f"CFGPULL_URL={base}\nCFGPULL_DEVICE_ID=dev1\nCFGPULL_ALLOW_UNSIGNED=1\n"
+        f"CFGPULL_INTERVAL=900\n"
+    )
+    (sandbox["cfg"] / "device.key").write_text("00" * 32 + "\n")
+
+    r = _run_cfgpull(sandbox, "fetch")
+    assert r.returncode == 0, r.stderr
+    # role=deny → 落点固定为 uplink-deny.yaml（与资产名无关）
+    target = sandbox["cfg"] / "mihomo" / "ruleset" / "uplink-deny.yaml"
+    assert target.read_text() == raw_v1.decode()
+    assert (sandbox["cfg"] / "assets.versions").read_text().split() == ["uplink-deny", "3", sha_v1]
+    downloads = [h for h in hits if h.endswith(".gz")]
+    assert downloads == ["/assets/uplink-deny.gz"], hits
+
+    # 第二轮：本地 rev/sha 与 payload 一致 → 不再下载
+    hits.clear()
+    r = _run_cfgpull(sandbox, "fetch")
+    assert r.returncode == 0, r.stderr
+    assert [h for h in hits if h.endswith(".gz")] == []
+
+    # 第三轮：发布新 rev → 下载、内容替换、旧内容留 .prev
+    raw_v2 = b"payload:\n  - '+.worse.example'\n"
+    sha_v2 = hashlib.sha256(raw_v2).hexdigest()
+    assets["uplink-deny"] = (4, raw_v2)
+    payload["assets"][0].update(rev=4, sha256=sha_v2)
+    hits.clear()
+    r = _run_cfgpull(sandbox, "fetch")
+    assert r.returncode == 0, r.stderr
+    assert target.read_text() == raw_v2.decode()
+    assert (target.parent / "uplink-deny.yaml.prev").read_text() == raw_v1.decode()
+    assert (sandbox["cfg"] / "assets.versions").read_text().split()[1] == "4"
+
+    del payload["assets"]
+    assert _run_cfgpull(sandbox, "fetch").returncode == 0
+    assert target.read_bytes() == raw_v2
+    payload["assets"] = []
+    baseline = target.with_name("uplink-allow.yaml")
+    baseline.write_text("local baseline")
+    assert _run_cfgpull(sandbox, "fetch").returncode == 0
+    assert not target.exists() and not target.with_suffix(".yaml.prev").exists()
+    assert baseline.read_text() == "local baseline"
+    assert (sandbox["cfg"] / "assets.versions").read_bytes() == b""
+
+
+def test_cfgpull_rejects_sha_mismatch(tmp_path: Path) -> None:
+    """解压后 sha256 对不上 → 不落盘、不推进版本（下一轮重试）。"""
+    raw = b"payload:\n  - '+.bad.example'\n"
+    payload = _asset_payload([{
+        "name": "uplink-deny", "kind": "rule-provider", "role": "deny", "rev": 3,
+        "sha256": "deadbeef", "size_gz": 0, "size_raw": len(raw), "path": "/assets/uplink-deny.gz",
+    }])
+    base, _ = _serve_assets(payload, {"uplink-deny": (3, raw)})
+    sandbox = _cfgpull_sandbox(tmp_path, payload)
+    (sandbox["cfg"] / "cfgpull.conf").write_text(
+        f"CFGPULL_URL={base}\nCFGPULL_DEVICE_ID=dev1\nCFGPULL_ALLOW_UNSIGNED=1\n"
+    )
+    (sandbox["cfg"] / "device.key").write_text("00" * 32 + "\n")
+    r = _run_cfgpull(sandbox, "fetch")
+    assert r.returncode != 0
+    assert "assets_incomplete" in (sandbox["state"] / "f50pro-cfgpull.state").read_text()
+    assert not (sandbox["cfg"] / "mihomo" / "ruleset" / "uplink-deny.yaml").exists()
+    assert (sandbox["cfg"] / "assets.versions").read_bytes() == b""
+
+
 def test_cfgpull_render_writes_config_exits_and_rules(tmp_path: Path) -> None:
     sandbox = _cfgpull_sandbox(tmp_path, CFGPULL_PAYLOAD)
     (sandbox["cfg"] / "enabled").write_text("0\n")
@@ -598,8 +821,9 @@ def test_cfgpull_render_writes_config_exits_and_rules(tmp_path: Path) -> None:
     }
     assert exits["selected"] == "jp-02"
 
-    assert (sandbox["cfg"] / "rules.dns").read_text().split() == ["ads.example.com", "tracker.example.net"]
-    assert (sandbox["cfg"] / "rules.ip").read_text().split() == ["203.0.113.0/24"]
+    # payload.rules.* 已废弃：既不落盘也不报错（老服务端仍下发时保持兼容）
+    assert not (sandbox["cfg"] / "rules.dns").exists()
+    assert not (sandbox["cfg"] / "rules.ip").exists()
 
     # 用户开关与已选出口绝不被覆盖
     assert (sandbox["cfg"] / "enabled").read_text().strip() == "0"
@@ -690,8 +914,8 @@ def test_report_sends_status_without_credentials(tmp_path: Path) -> None:
     (cfg / ".config.sha256").write_text("a" * 64 + "\n")
     (cfg / "exits.json").write_text(json.dumps({"exits": CFGPULL_PAYLOAD["exits"], "selected": "jp-02"}))
     (cfg / "selected_exit").write_text("hk-01\n")
-    (cfg / "rules.dns").write_text("ads.example.com\ntracker.example.net\n")
-    (cfg / "rules.ip").write_text("203.0.113.0/24\n")
+    (cfg / "assets.versions").write_text(
+        "uplink-deny 3 " + "b" * 64 + "\nuplink-allow 4 " + "c" * 64 + "\n")
 
     uplink = sandbox["bin"] / "uplink-stub"
     uplink.write_text(
@@ -733,7 +957,9 @@ def test_report_sends_status_without_credentials(tmp_path: Path) -> None:
     assert body["enabled"] is True and body["feature_allowed"] is True
     assert body["selected_exit_id"] == "hk-01"
     assert body["exit_count"] == 2
-    assert body["rules_dns_count"] == 2 and body["rules_ip_count"] == 1
+    assert body["asset_count"] == 2
+    assert body["assets_sha256"] == hashlib.sha256((cfg / "assets.versions").read_bytes()).hexdigest()
+    assert "rules_dns_count" not in body and "rules_ip_count" not in body
     assert body["client_version"] == "9.9.9"
     assert len(body["config_sha256"]) == 64
 
@@ -762,3 +988,237 @@ def test_report_without_config_is_noop(tmp_path: Path) -> None:
     r = subprocess.run(["sh", str(REPORT_SH), "once"], capture_output=True, text=True, env=env)
     assert r.returncode == 0
     assert not (tmp_path / "called").exists()
+
+
+# ---------------------------------------------------------------- 7) 白名单分流配置
+def _render_config_for_test(sandbox: dict[str, Path], *, exits: dict | None = EXITS_DOC,
+                            provider: bool = False, geodata: bool = False) -> str:
+    _add_mihomo_stub(sandbox)
+    _write_exits(sandbox, exits)
+    if provider:
+        ruleset = sandbox["cfg"] / "mihomo" / "ruleset"
+        ruleset.mkdir(parents=True, exist_ok=True)
+        (ruleset / "uplink-allow.yaml").write_text("payload:\n  - '+.example.com'\n", encoding="utf-8")
+    if geodata:
+        (sandbox["cfg"] / "mihomo").mkdir(parents=True, exist_ok=True)
+        for n in ("GeoSite.dat", "Country.mmdb"):
+            (sandbox["cfg"] / "mihomo" / n).write_bytes(b"x")
+    (sandbox["cfg"] / "enabled").write_text("1\n")
+    _run_dataplane(sandbox, ["reload"])
+    return (sandbox["cfg"] / "mihomo" / "config.yaml").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("proxy", [True, False])
+def test_ppp_failure_and_recovery_leave_direct_path_intact(sandbox, proxy):
+    _add_mihomo_stub(sandbox)
+    _write_exits(sandbox, EXITS_DOC if proxy else None)
+    connector = sandbox["tmp"] / "no-connector"
+    connector.write_text("#!/bin/sh\necho started\n")
+    connector.chmod(0o755)
+    (sandbox["cfg"] / "config.env").write_text("UPLINK_L2TP_SERVER=vpn.example\nUPLINK_TUNNEL_IFACE=ppp7\n")
+    up = sandbox["tmp"] / "ip.log.up"
+    up.touch()
+    _run_dataplane(sandbox, ["enable"])
+    assert _run_dataplane(sandbox, ["status"])["error"] == ""
+    cfg = (sandbox["cfg"] / "mihomo/config.yaml").read_text()
+    assert cfg.count("interface-name: 'ppp7'\n    routing-mark: 3920") == (2 if proxy else 1)
+    assert "interface-name: 'wwan0'" in cfg and "MATCH,wan" in cfg
+    assert ("udp: true" in cfg) == proxy
+    up.unlink()
+    _run_dataplane(sandbox, ["reload"])
+    assert _run_dataplane(sandbox, ["status"])["error"] == "l2tp_down"
+    up.touch()
+    _run_dataplane(sandbox, ["reload"])
+    assert _run_dataplane(sandbox, ["status"])["error"] == ""
+    log = (sandbox["tmp"] / "ip.log").read_text()
+    assert log.count("rule add pref 10502 iif br-lan lookup 205") == 1
+    assert log.count("rule add pref 10501 fwmark 0xf50 lookup 206") == 1
+    assert "route replace unreachable default table 206" in log
+    assert log.count("route replace default dev ppp7 table 206 metric 10") == 2
+    assert "route del default dev ppp7 table 206 metric 10" in log
+    assert "rule del" not in log and " via " not in log and "/32" not in log
+    assert (sandbox["tmp"] / "mihomo.log").read_text().count("-d ") == 1
+    (sandbox["cfg"] / "config.env").write_text("UPLINK_FEATURE_ALLOWED=0\n")
+    _run_dataplane(sandbox, ["reload"])
+    assert "rule del pref 10502 iif br-lan lookup 205" in (sandbox["tmp"] / "ip.log").read_text()
+
+
+@pytest.mark.parametrize("exits", [EXITS_DOC, None])
+def test_invalid_exit_cannot_silently_use_bare_ppp(sandbox, exits):
+    (sandbox["cfg"] / "selected_exit").write_text("removed\n")
+    cfg = _render_config_for_test(sandbox, exits=exits, provider=True, geodata=True)
+    assert "RULE-SET,uplink-allow,REJECT" in cfg and "GEOSITE,geolocation-!cn,REJECT" in cfg
+    assert "MATCH,wan" in cfg and "dns-query#REJECT" in cfg
+    assert _run_dataplane(sandbox, ["status"])["error"] == "invalid_exit"
+
+
+def test_explicit_empty_pool_allows_ppp_and_preserves_selection(sandbox):
+    selection = sandbox["cfg"] / "selected_exit"
+    selection.write_text("removed\n")
+    cfg = _render_config_for_test(sandbox, exits={"exits": []}, provider=True)
+    assert "RULE-SET,uplink-allow,l2tp" in cfg and selection.read_text() == "removed\n"
+
+
+def test_policy_priority_conflict_does_not_replace_foreign_rule(sandbox):
+    (sandbox["tmp"] / "ip.log.rules").write_text("10502: from all lookup 77\n")
+    _run_uplink(sandbox, ["enable"])
+    assert (sandbox["tmp"] / "ip.log").read_text().strip() == "ip -4 rule show"
+    assert _run_uplink(sandbox, ["status"])["error"] == "policy_route_failed"
+
+
+def test_legacy_wan_restored_only_once_after_lan_guard(sandbox):
+    ip = sandbox["bin"] / "ip"
+    ip.write_text(ip.read_text().replace("default via 10.0.0.1 dev wwan0 proto dhcp", "default dev f50tun0"))
+    snapshot = sandbox["state"] / "f50pro-uplink.wan"
+    snapshot.write_text("WAN_DEV=wwan0\nWAN_VIA=10.0.0.1\n")
+    _render_config_for_test(sandbox)
+    assert not snapshot.exists()
+    log = (sandbox["tmp"] / "ip.log").read_text()
+    assert log.index("rule add pref 10502") < log.index("route replace default via 10.0.0.1 dev wwan0")
+
+
+def test_split_config_is_whitelist_mode_with_direct_default(sandbox: dict[str, Path]) -> None:
+    cfg = _render_config_for_test(sandbox, geodata=True)
+    assert "mode: rule" in cfg, "必须是规则模式（不是 global 全量代理）"
+    assert "MATCH,wan" in cfg, "默认直连（白名单模式，且必须绑 WAN，否则会被 mihomo 判为回环）"
+    assert "GEOSITE,geolocation-!cn,exit" in cfg
+    assert "GEOIP,!CN,exit,no-resolve" in cfg
+
+
+def test_split_config_binds_wan_and_l2tp_interfaces(sandbox: dict[str, Path]) -> None:
+    cfg = _render_config_for_test(sandbox)
+    assert "name: wan" in cfg and "type: direct" in cfg
+    assert "interface-name: 'wwan0'" in cfg, "国内直连必须绑 WAN 接口（沙箱里默认路由是 wwan0）"
+    assert "name: l2tp" in cfg and "interface-name: 'ppp0'" in cfg
+
+
+def test_split_config_without_geodata_falls_back_to_geoip(sandbox: dict[str, Path]) -> None:
+    """没有 GeoSite.dat 时不得写入 GEOSITE 规则（否则 mihomo 启动失败），仍有 GEOIP 兜底。"""
+    cfg = _render_config_for_test(sandbox, geodata=False)
+    assert "GEOSITE," not in cfg
+    assert "GEOIP,!CN,exit,no-resolve" in cfg
+
+
+def test_split_config_dns_policy_is_bidirectional(sandbox: dict[str, Path]) -> None:
+    cfg = _render_config_for_test(sandbox)
+    assert "listen: 127.0.0.1:1053" in cfg
+    assert "'geosite:cn'" in cfg and "223.5.5.5" in cfg
+    assert "'geosite:geolocation-!cn'" in cfg
+    assert "dns-query#exit" in cfg, "海外域名必须经出口解析（防污染）"
+    assert "enhanced-mode: normal" in cfg, "不使用 fake-ip"
+    assert "sniffer:" in cfg and "enable: true" in cfg, "无 fake-ip 时必须开 sniffer 才能拿到域名"
+
+
+def test_split_config_uses_rule_set_only_when_provider_exists(sandbox: dict[str, Path]) -> None:
+    plain = _render_config_for_test(dict(sandbox))
+    assert "RULE-SET" not in plain and "rule-providers" not in plain
+    shutil.rmtree(sandbox["cfg"] / "mihomo", ignore_errors=True)
+    (sandbox["cfg"] / "enabled").write_text("1\n")
+    with_provider = _render_config_for_test(
+        {"bin": sandbox["bin"], "cfg": sandbox["cfg"], "state": sandbox["state"], "tmp": sandbox["tmp"]},
+        provider=True)
+    assert "RULE-SET,uplink-allow,exit" in with_provider
+    assert "rule-providers" in with_provider
+
+
+def test_asset_engine_other_is_skipped(tmp_path: Path) -> None:
+    """engine 不认识（如 sing-box）的资产不落盘——同平台未来可能有别的引擎。"""
+    raw = b"payload:\n  - '+.bad.example'\n"
+    import hashlib
+    payload = _asset_payload([{
+        "name": "uplink-deny", "kind": "rule-provider", "role": "deny", "engine": "sing-box",
+        "rev": 1, "sha256": hashlib.sha256(raw).hexdigest(), "size_gz": 0,
+        "size_raw": len(raw), "path": "/assets/uplink-deny.gz",
+    }])
+    base, _ = _serve_assets(payload, {"uplink-deny": (1, raw)})
+    sandbox = _cfgpull_sandbox(tmp_path, payload)
+    (sandbox["cfg"] / "cfgpull.conf").write_text(
+        f"CFGPULL_URL={base}\nCFGPULL_DEVICE_ID=dev1\nCFGPULL_ALLOW_UNSIGNED=1\n")
+    (sandbox["cfg"] / "device.key").write_text("00" * 32 + "\n")
+    r = _run_cfgpull(sandbox, "fetch")
+    assert r.returncode == 0, r.stderr
+    assert not (sandbox["cfg"] / "mihomo" / "ruleset" / "uplink-deny.yaml").exists()
+
+
+def test_cfgpull_conditional_fetch_and_reload_retry(tmp_path: Path) -> None:
+    import hashlib
+
+    raw = b"test geodata"
+    payload = _asset_payload([{
+        "name": "GeoSite.dat", "kind": "geodata", "rev": 1,
+        "sha256": hashlib.sha256(raw).hexdigest(), "path": "/assets/GeoSite.dat.gz",
+    }])
+    payload.update(version=1, device_id="dev1", exits=[])
+    base, hits = _serve_assets(payload, {"GeoSite.dat": (1, raw)})
+    sandbox = _cfgpull_sandbox(tmp_path, payload)
+    cfg = sandbox["cfg"]
+    (cfg / "cfgpull.conf").write_text(f"CFGPULL_URL={base}\nCFGPULL_DEVICE_ID=dev1\n")
+    (cfg / "device.key").write_text("00" * 32 + "\n")
+    (cfg / "pubkey.usign").write_text("test key\n")
+    usign = sandbox["bin"] / "usign"
+    usign.write_text("#!/bin/sh\nexit 0\n")
+    usign.chmod(0o755)
+    uplink = sandbox["bin"] / "uplink"
+    uplink.write_text('#!/bin/sh\necho "$*" >> "$F50PRO_UPLINK_STATE_DIR/log"\n'
+                      '[ "$1" != reload-assets ] || [ -f "$F50PRO_UPLINK_STATE_DIR/ready" ]\n')
+    uplink.chmod(0o755)
+    env = {"F50PRO_UPLINK_NO_RELOAD": "0", "F50PRO_UPLINK_BIN": str(uplink)}
+    config = "/v1/device/dev1/uplink.json"
+    log = sandbox["state"] / "log"
+
+    def fetch(ok: bool = True) -> None:
+        hits.clear()
+        log.write_text("")
+        r = _run_cfgpull(sandbox, "fetch", env_extra=env)
+        assert (r.returncode == 0) == ok, r.stderr
+
+    fetch(False)
+    assert not (cfg / "etag").exists()
+    assert hits == [config, config + ".sig", "/assets/GeoSite.dat.gz"]
+    (sandbox["state"] / "ready").touch()
+    fetch()
+    assert hits == [config, config + ".sig"]
+    assert log.read_text().splitlines() == ["reload", "reload-assets geodata"]
+    assert (cfg / "config_version").read_text().strip() == "1"
+    fetch()
+    assert hits == [config] and not log.read_text()
+    (cfg / "mihomo" / "GeoSite.dat").unlink()
+    fetch()
+    assert hits == [config, config + ".sig", "/assets/GeoSite.dat.gz"]
+    assert (cfg / "mihomo" / "GeoSite.dat").read_bytes() == raw
+    for change in ({"version": 0}, {"version": 2, "device_id": "dev2"}):
+        payload.update(change)
+        fetch(False)
+        assert not log.read_text() and (cfg / "config_version").read_text().strip() == "1"
+    payload.update(device_id="dev1")
+    fetch()
+    assert hits == [config, config + ".sig"] and log.read_text() == "reload\n"
+    assert (cfg / "config_version").read_text().strip() == "2"
+
+
+def test_cfgpull_daemon_backoff_and_reset(tmp_path: Path) -> None:
+    sandbox = _cfgpull_sandbox(tmp_path, {})
+    # 缺少密钥模拟连续失败。短暂清空配置进入待机，验证恢复周期和下次退避。
+    conf = sandbox["cfg"] / "cfgpull.conf"
+    conf.write_text("CFGPULL_URL=https://example.com\nCFGPULL_DEVICE_ID=dev1\n")
+    script = '''
+        n=0
+        sleep() {
+            echo "$1"
+            n=$((n+1))
+            case "$n" in
+                5) mv "$CONF" "$CONF.saved" ;;
+                6) mv "$CONF.saved" "$CONF" ;;
+                7) exit 0 ;;
+            esac
+        }
+        . "$PULL_SCRIPT"
+    '''
+    env = dict(os.environ, PULL_SCRIPT=str(CFGPULL_SH), F50PRO_UPLINK_CFG_DIR=str(sandbox["cfg"]),
+               F50PRO_UPLINK_STATE_DIR=str(sandbox["state"]), F50PRO_UPLINK_LOGGER="true")
+    r = subprocess.run(["sh", "-c", script, "sh", "daemon"], env=env, text=True,
+                       timeout=10, capture_output=True, check=True)
+    delays = list(map(int, r.stdout.splitlines()))
+    expected = [60, 180, 540, 900, 900, 900, 60]
+    assert len(delays) == len(expected)
+    assert all(base <= actual <= base + 60 for base, actual in zip(expected, delays))
