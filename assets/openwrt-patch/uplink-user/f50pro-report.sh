@@ -79,7 +79,7 @@ post_json() {   # post_json <url> <file> <device> <ts> <sig>
         _pins=""
         [ "$(conf_get CFGPULL_INSECURE)" = "1" ] && _pins="--no-check-certificate"
         # shellcheck disable=SC2086
-        uclient-fetch -q $_pins -O /dev/null \
+        uclient-fetch -q $_pins -O - \
             --header "Content-Type: application/json" \
             --header "X-F50-Device: $_pdev" --header "X-F50-Ts: $_pts" --header "X-F50-Sig: $_psig" \
             --post-data "$(cat "$_pfile")" "$_purl"
@@ -89,7 +89,7 @@ post_json() {   # post_json <url> <file> <device> <ts> <sig>
         _pins=""
         [ "$(conf_get CFGPULL_INSECURE)" = "1" ] && _pins="--no-check-certificate"
         # shellcheck disable=SC2086
-        wget -q $_pins -O /dev/null \
+        wget -q $_pins -O - \
             --header="Content-Type: application/json" \
             --header="X-F50-Device: $_pdev" --header="X-F50-Ts: $_pts" --header="X-F50-Sig: $_psig" \
             --post-data="$(cat "$_pfile")" "$_purl"
@@ -155,8 +155,12 @@ do_report() {
     case "$_uptime" in ''|*[!0-9]*) _uptime=0 ;; esac
     _ver="$(conf_get F50PRO_CLIENT_VERSION)"
 
+    _remote=''
+    if [ "$(conf_get REPORT_DIAGNOSTICS)" = 1 ] && [ -x /usr/libexec/f50diag ] && [ -r /proc/sys/kernel/random/boot_id ]; then
+        _remote=',"remote_boot":"'"$(cat /proc/sys/kernel/random/boot_id)"'"'
+    fi
     cat > "$_tmp" <<EOF
-{"state":"$(json_esc "$_state")","error":"$(json_esc "$_error")","mode":"$(json_esc "$_mode")","iface":"$(json_esc "$_iface")","enabled":$_enabled,"feature_allowed":$_allowed,"config_sha256":"$(json_esc "$_sha")","config_age_sec":$_age,"selected_exit_id":"$(json_esc "$_sel")","exit_count":$_exit_count,"asset_count":$_asset_count,"assets_sha256":"$_assets_sha","client_version":"$(json_esc "$_ver")","uptime_sec":$_uptime}
+{"state":"$(json_esc "$_state")","error":"$(json_esc "$_error")","mode":"$(json_esc "$_mode")","iface":"$(json_esc "$_iface")","enabled":$_enabled,"feature_allowed":$_allowed,"config_sha256":"$(json_esc "$_sha")","config_age_sec":$_age,"selected_exit_id":"$(json_esc "$_sel")","exit_count":$_exit_count,"asset_count":$_asset_count,"assets_sha256":"$_assets_sha","client_version":"$(json_esc "$_ver")","uptime_sec":$_uptime$_remote}
 EOF
 
     _path="/v1/device/$_dev/status"
@@ -164,11 +168,17 @@ EOF
     _sig="$(hmac_hex "$_key" "$_dev
 $_ts
 $_path")"
-    if post_json "${_base%/}$_path" "$_tmp" "$_dev" "$_ts" "$_sig"; then
-        rm -f "$_tmp"
+    _reply="$(mktemp /tmp/f50pro-reply.XXXXXX)" || { rm -f "$_tmp"; return 1; }
+    if (ulimit -f 16 && post_json "${_base%/}$_path" "$_tmp" "$_dev" "$_ts" "$_sig") > "$_reply"; then
+        if [ -n "$_remote" ] && grep -q '"remote"' "$_reply"; then
+            {
+                /usr/libexec/f50diag "${_base%/}" "$_dev" "$(conf_get REPORT_DIAGNOSTICS_LAB)" <&3 >/dev/null 2>&1 &
+            } 3< "$_reply"
+        fi
+        rm -f "$_tmp" "$_reply"
         return 0
     fi
-    rm -f "$_tmp"
+    rm -f "$_tmp" "$_reply"
     log "report_failed"
     return 1
 }
@@ -177,7 +187,10 @@ case "${1:-once}" in
     once|fetch|"") do_report ;;
     daemon)
         _interval="$(conf_get REPORT_INTERVAL)"
-        [ -n "$_interval" ] || _interval=300
+        if [ -z "$_interval" ]; then
+            _interval=300
+            [ "$(conf_get REPORT_DIAGNOSTICS)" = 1 ] && _interval=60
+        fi
         while :; do
             do_report || true
             sleep "$_interval"
