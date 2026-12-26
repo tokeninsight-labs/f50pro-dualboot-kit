@@ -31,7 +31,7 @@ ACL = ASSET_DIR / "f50pro-user.acl.json"
 INSTALL = ASSET_DIR / "install.sh"
 
 SHELL_FILES = sorted(
-    p for p in ASSET_DIR.iterdir() if p.is_file() and p.suffix in (".sh", ".rpcd", ".init")
+    p for p in ASSET_DIR.iterdir() if p.is_file() and p.name != "f50pro-wifi.rpcd" and p.suffix in (".sh", ".rpcd", ".init")
 )
 
 
@@ -50,19 +50,18 @@ def test_acl_grants_only_whitelisted_methods() -> None:
 
     assert grp["read"]["ubus"] == {
         "f50pro-repeater": ["status", "scan"],
+        "f50pro-wifi": ["status"],
         "f50pro-sim": ["status"],
         "f50pro-uplink": ["status", "exits"],
-        # rpcd 的 uci 是 ubus 对象：除了下面 "uci" 文件授权，还必须给这些方法（否则 uci.get 一律 Access denied）
-        "uci": ["get"],
     }
     assert grp["write"]["ubus"] == {
         "f50pro-repeater": ["connect", "disconnect"],
+        "f50pro-wifi": ["update"],
         "f50pro-sim": ["set_slot"],
         "f50pro-uplink": ["enable", "disable", "set_exit"],
-        "uci": ["set", "commit"],
     }
-    assert grp["read"]["uci"] == ["wireless"]
-    assert grp["write"]["uci"] == ["wireless"]
+    assert "uci" not in grp["read"]
+    assert "uci" not in grp["write"]
 
 
 def test_acl_never_exposes_admin_surfaces() -> None:

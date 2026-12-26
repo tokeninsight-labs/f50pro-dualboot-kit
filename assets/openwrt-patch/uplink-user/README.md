@@ -1,6 +1,6 @@
 # uplink-user — 受限用户的网络开关服务（`f50pro-uplink` + `f50pro-sim`）
 
-给**受限账号**（`user`，无 shell）使用的两个 ubus 服务，配合 `rpcd` ACL 白名单工作。
+给**受限账号**（`user`，无 shell）使用的 ubus 服务，配合 `rpcd` ACL 白名单工作。
 管理员侧（LuCI）不受影响，也不需要这些服务。
 
 | 文件 | 落点 | 作用 |
@@ -13,6 +13,7 @@
 | `f50pro-report.sh` | `/usr/libexec/f50pro-report.sh` | 上报运行状态（链路/当前出口/配置指纹/规则数），**不含凭据** |
 | `f50pro-report.init` | `/etc/init.d/f50pro-report` | 定时上报（默认 5 分钟） |
 | `f50pro-uplink.init` | `/etc/init.d/f50pro-uplink` | procd supervisor（每 3 s tick） |
+| `f50pro-wifi.rpcd` | `/usr/libexec/rpcd/f50pro-wifi` | 本机热点名称与密码 |
 | `f50pro-sim.rpcd` | `/usr/libexec/rpcd/f50pro-sim` | rpcd 插件：`status/set_slot`（逻辑数据卡切换） |
 | `f50pro-user.acl.json` | `/usr/share/rpcd/acl.d/f50pro-user.json` | 用户 ACL 组（默认拒绝 + 逐方法白名单） |
 | `install.sh` | — | 幂等安装器（`--dry-run` 可预览） |
@@ -42,6 +43,8 @@
 
 `supported:false` 表示本机探测不到可用的厂商方法（界面应显示"不支持"并禁用操作）。
 
+`f50pro-wifi.status` 只返回本机热点名称。`f50pro-wifi.update` 接收 `expected_ssid`、`ssid` 和可选 `key`，校验原名称和唯一主热点后提交并重载。受限账号不授予 UCI。
+
 ### ACL 组（`f50pro-user`）
 
 ```json
@@ -53,18 +56,16 @@
         "f50pro-repeater": ["status", "scan"],
         "f50pro-sim": ["status"],
         "f50pro-uplink": ["status", "exits"],
-        "uci": ["get"]
-      },
-      "uci": ["wireless"]
+        "f50pro-wifi": ["status"]
+      }
     },
     "write": {
       "ubus": {
         "f50pro-repeater": ["connect", "disconnect"],
         "f50pro-sim": ["set_slot"],
         "f50pro-uplink": ["enable", "disable", "set_exit"],
-        "uci": ["set", "commit"]
-      },
-      "uci": ["wireless"]
+        "f50pro-wifi": ["update"]
+      }
     }
   }
 }

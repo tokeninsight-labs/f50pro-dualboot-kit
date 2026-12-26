@@ -1,0 +1,47 @@
+#!/usr/bin/ucode
+'use strict';
+import * as fs from 'fs';
+import * as uci from 'uci';
+
+function has_ctrl(s) {
+    return (index(s, '\n') >= 0 || index(s, '\r') >= 0 || index(s, chr(0)) >= 0);
+}
+
+// Restricted callers cannot supply a UCI section, radio or security mode.
+function local_ap(args) {
+    let c = uci.cursor();
+    let primary = null, matches = [];
+    c.foreach('wireless', 'wifi-iface', (s) => {
+        if (s.device != 'radio0' || s.mode != 'ap' || s.disabled == '1') return;
+        let nets = type(s.network) == 'array' ? s.network : split(s.network || '', ' ');
+        if (index(nets, 'lan') < 0) return;
+        if (s['.name'] == 'default_radio0') primary = s;
+        push(matches, s);
+    });
+    let ap = primary || (length(matches) == 1 ? matches[0] : null);
+    if (!ap || !ap.ssid) return { ok: 0, error: '无法确定本机热点' };
+    if (args == null) return { ok: 1, ssid: ap.ssid };
+    if (args.expected_ssid !== ap.ssid) return { ok: 0, error: '热点已变更，请刷新后重试' };
+    let key = args.key ?? '';
+    if (type(args.ssid) != 'string' || !length(trim(args.ssid)) || length(args.ssid) > 32 || has_ctrl(args.ssid))
+        return { ok: 0, error: '热点名称需为 1 至 32 字节' };
+    if (type(key) != 'string' || (key && (length(key) < 8 || length(key) > 63 || has_ctrl(key))))
+        return { ok: 0, error: '热点密码需为 8 至 63 字节' };
+    let name = ap['.name'];
+    if (!c.set('wireless', name, 'ssid', args.ssid) ||
+        (key && (!c.set('wireless', name, 'key', key) || !c.set('wireless', name, 'encryption', 'psk2+ccmp'))) ||
+        !c.commit('wireless')) return { ok: 0, error: '热点配置保存失败' };
+    system('(sleep 1; wifi reload) </dev/null >/dev/null 2>&1 &');
+    return { ok: 1 };
+}
+
+let result = { ok: 0, error: 'invalid_request' };
+if (ARGV[0] == 'list') {
+    result = { status: {}, update: { expected_ssid: 'String', ssid: 'String', key: 'String' } };
+} else if (ARGV[0] == 'call') {
+    let args = null;
+    try { args = json(fs.stdin.read('all') || '{}'); } catch (e) {}
+    if (ARGV[1] == 'status') result = local_ap(null);
+    else if (ARGV[1] == 'update' && type(args) == 'object') result = local_ap(args);
+}
+print(sprintf('%J\n', result));

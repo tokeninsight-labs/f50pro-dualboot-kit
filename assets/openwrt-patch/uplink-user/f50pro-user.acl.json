@@ -6,18 +6,16 @@
 				"f50pro-repeater": ["status", "scan"],
 				"f50pro-sim": ["status"],
 				"f50pro-uplink": ["status", "exits"],
-				"uci": ["get"]
-			},
-			"uci": ["wireless"]
+				"f50pro-wifi": ["status"]
+			}
 		},
 		"write": {
 			"ubus": {
 				"f50pro-repeater": ["connect", "disconnect"],
 				"f50pro-sim": ["set_slot"],
 				"f50pro-uplink": ["enable", "disable", "set_exit"],
-				"uci": ["set", "commit"]
-			},
-			"uci": ["wireless"]
+				"f50pro-wifi": ["update"]
+			}
 		}
 	}
 }
