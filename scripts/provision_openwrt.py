@@ -1030,6 +1030,21 @@ UPSTREAM_FLOW_DEFAULTS = {
 }
 
 
+def _read_cfgpull_keys(device_key_file: Path | None, pubkey_file: Path | None) -> tuple[str | None, bytes | None]:
+    key = device_key_file.read_text(encoding="utf-8").strip() if device_key_file else None
+    if key is not None and not re.fullmatch(r"[0-9a-fA-F]{64}", key):
+        raise ValueError("device key must be 64 hex chars")
+    public = pubkey_file.read_bytes() if pubkey_file else None
+    if public is not None:
+        lines = public.splitlines()
+        if len(lines) != 2 or not lines[0].startswith(b"untrusted comment: "):
+            raise ValueError("expected a two-line usign configuration public key")
+        raw = base64.b64decode(lines[1], validate=True)
+        if len(raw) != 42 or raw[:2] != b"Ed":
+            raise ValueError("invalid usign configuration public key")
+    return key, public
+
+
 def _ensure_cfgpull_setup(
     ssh,
     sftp,
@@ -1054,6 +1069,7 @@ def _ensure_cfgpull_setup(
         res["skipped"].append(why)
 
     # 1) cfgpull.conf（URL + 设备号 + 间隔）——缺任一项就不配置，拉取器会安静待机
+    raw, public = _read_cfgpull_keys(device_key_file, pubkey_file)
     if not cfg_url or not device_code:
         _skip("no_cfg_url_or_device_code")
     else:
@@ -1069,31 +1085,23 @@ def _ensure_cfgpull_setup(
         res["cfg_conf"] = {"url": cfg_url, "device": device_code, "interval": iv}
 
     # 2) device.key（HMAC-SHA256(TEAM_SECRET, deviceID) 的 hex）
-    if device_key_file is None:
+    if raw is None:
         _skip("no_device_key_file")
     else:
-        raw = Path(device_key_file).read_text(encoding="utf-8").strip()
-        if not re.fullmatch(r"[0-9a-fA-F]{64}", raw):
-            raise ValueError(f"device key must be 64 hex chars, got {len(raw)} chars")
         sftp_put_bytes(sftp, (raw.lower() + "\n").encode("ascii"), "/etc/f50pro/uplink/device.key", mode=0o600)
         res["device_key"] = "installed"
 
     # 3) pubkey.usign（验签公钥）
-    if pubkey_file is not None and Path(pubkey_file).is_file():
-        sftp_put_bytes(sftp, Path(pubkey_file).read_bytes(), "/etc/f50pro/uplink/pubkey.usign", mode=0o644)
+    if public is not None:
+        sftp_put_bytes(sftp, public, "/etc/f50pro/uplink/pubkey.usign", mode=0o644)
         res["pubkey"] = "from_param"
     else:
-        # 复用 updater 的公钥（同一套 usign 体系）
-        ssh_run(
-            ssh,
-            "mkdir -p /etc/f50pro/uplink; "
-            "[ -f /etc/f50pro/uplink/pubkey.usign ] || "
-            "[ -f /etc/f50pro-updater/pubkey.usign ] && cp -p /etc/f50pro-updater/pubkey.usign /etc/f50pro/uplink/pubkey.usign 2>/dev/null; "
-            "[ -f /etc/f50pro/uplink/pubkey.usign ] && echo PUBKEY_OK || echo PUBKEY_MISSING",
-            check=False,
-            timeout=20,
-        )
-        res["pubkey"] = "reused_or_missing" if res.get("device_key") else "skipped"
+        # 配置与固件升级使用独立信任根，未提供时保留设备现有配置公钥。
+        res["pubkey"] = "unchanged"
+        if res.get("cfg_conf"):
+            rc, _, _ = ssh_run(ssh, "usign -F -p /etc/f50pro/uplink/pubkey.usign >/dev/null", check=False, timeout=15)
+            if rc != 0:
+                _skip("no_config_public_key")
 
     # 4) 基线 geodata（GeoSite.dat / Country.mmdb）—— 缺失时 mihomo 只是没有 GEOSITE 规则
     if geodata_dir is None:
@@ -1142,7 +1150,7 @@ def _ensure_cfgpull_setup(
         check=False,
         timeout=40,
     )
-    res["installed"] = bool(res.get("cfg_conf") and res.get("device_key"))
+    res["installed"] = bool(res.get("cfg_conf") and res.get("device_key") and "no_config_public_key" not in res["skipped"])
     return res
 
 
@@ -3057,6 +3065,7 @@ def provision_openwrt(
     if profile_id not in PROFILES or not PROFILES[profile_id]["openwrt"]:
         raise ValueError(f"Profile {profile_id} does not include OpenWrt")
     validate_openwrt_wifi_password(wifi_password)
+    _read_cfgpull_keys(cfg_device_key_file, cfg_pubkey_file)
     if generate_password and not root_password and out_dir is None and credentials_file is None:
         raise ValueError(
             "--generate-password requires --out-dir or --credentials-file so the generated OpenWrt root password can be persisted"
@@ -3606,6 +3615,16 @@ def provision_openwrt(
     return result
 
 
+def add_cfgpull_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--device-code", help="设备号（用于 cfgpull 的 CFGPULL_DEVICE_ID）")
+    parser.add_argument("--cfg-url", help="配置下发服务基址（如 https://admin.example.com）")
+    parser.add_argument("--cfg-device-key-file", type=Path, help="含 64 位 hex 的 HMAC 设备密钥文件")
+    parser.add_argument("--cfg-pubkey-file", type=Path, help="配置验签公钥（缺省保留设备原公钥）")
+    parser.add_argument("--cfg-interval", type=int, default=None, help="拉取间隔秒（默认 900）")
+    parser.add_argument("--geodata-dir", type=Path, help="基线 GeoSite.dat / Country.mmdb 目录")
+    parser.add_argument("--base-whitelist-file", type=Path, help="基线白名单 rule-provider（yaml）")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", required=True, choices=[p for p, v in PROFILES.items() if v["openwrt"]])
@@ -3643,13 +3662,7 @@ def main() -> int:
         type=Path,
         help="Directory with local xl2tpd-*.apk and ppp-mod-pppol2tp-*.apk (installed via apk extract)",
     )
-    parser.add_argument("--device-code", help="设备号（用于 cfgpull 的 CFGPULL_DEVICE_ID）")
-    parser.add_argument("--cfg-url", help="配置下发服务基址（如 https://admin.example.com）")
-    parser.add_argument("--cfg-device-key-file", type=Path, help="含 64 位 hex 的 HMAC 设备密钥文件")
-    parser.add_argument("--cfg-pubkey-file", type=Path, help="usign 公钥（缺省复用 updater 的）")
-    parser.add_argument("--cfg-interval", type=int, default=None, help="拉取间隔秒（默认 900）")
-    parser.add_argument("--geodata-dir", type=Path, help="基线 GeoSite.dat / Country.mmdb 目录")
-    parser.add_argument("--base-whitelist-file", type=Path, help="基线白名单 rule-provider（yaml）")
+    add_cfgpull_arguments(parser)
     parser.add_argument(
         "--user-account-password",
         help="Password for the restricted user account (default: the root password applied in this run)",

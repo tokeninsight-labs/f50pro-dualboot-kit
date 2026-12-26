@@ -1,7 +1,7 @@
 #!/bin/sh
 # f50pro-cfgpull.sh — 拉取签名配置并原子渲染到 /etc/f50pro/uplink/
 #
-# 职责只有三件：
+# 职责：
 #   1) 用每台设备自己的 device.key 计算 HMAC，向管理端拉取 uplink.json + .sig
 #   2) 用 usign 公钥验签（默认失败即拒绝写入）
 #   3) 把 payload 渲染成设备侧文件：config.env / exits.json（访问规则不再走这里，见 assets[]）
@@ -160,7 +160,7 @@ render_payload() {   # render_payload <payload.json>
     printf '{"exits":[%s],"selected":"%s"}\n' "$_body" "$(json_esc "$_selected")" > "$_stage/exits.json"
 
     # 说明：payload.rules{dns_block,ip_block} 已废弃（无消费者）。访问规则走 assets[]
-    # 的 role=allow（uplink-allow）/ role=deny（uplink-deny），由 sync_assets 落成 rule-provider。
+    # 的 role，由 sync_assets 分别落成域名和 CIDR 的 rule-provider。
 
     # ---- 首次默认开关：只在 enabled 文件不存在时写 ----
     if [ ! -e "$CFG_DIR/enabled" ]; then
@@ -190,33 +190,12 @@ reload_uplink() {
 
 # ---------------------------------------------------------------- 资产同步
 
-av_get() {   # av_get <name> <rev|sha256>
-    [ -r "$AV_FILE" ] || return 0
-    awk -v n="$1" -v f="${2:-rev}" '$1 == n { print (f == "rev" ? $2 : $3); exit }' "$AV_FILE" 2>/dev/null
-}
-
-av_put() {   # av_put <name> <rev> <sha256>
-    _avt="$AV_FILE.tmp"
-    : > "$_avt" 2>/dev/null || return 1
-    if [ -r "$AV_FILE" ]; then
-        awk -v n="$1" -v r="$2" -v s="$3" '
-            $1 == n { print n, r, s; seen = 1; next }
-            { print }
-            END { if (!seen) print n, r, s }
-        ' "$AV_FILE" >> "$_avt" 2>/dev/null
-    else
-        printf '%s %s %s\n' "$1" "$2" "$3" >> "$_avt"
-    fi
-    mv -f "$_avt" "$AV_FILE"
-}
-
 asset_target() {   # asset_target <kind> <role> <name> → 设备侧落点
     case "$1" in
         rule-provider)
             # 落点由 role 决定（设备只认 role，不靠资产名猜）
             case "$2" in
-                allow) printf '%s/ruleset/uplink-allow.yaml' "$MIHOMO_DIR" ;;
-                deny)  printf '%s/ruleset/uplink-deny.yaml' "$MIHOMO_DIR" ;;
+                allow|deny|allow-ipcidr|deny-ipcidr) printf '%s/ruleset/uplink-%s.yaml' "$MIHOMO_DIR" "$2" ;;
                 *) return 1 ;;
             esac
             ;;
@@ -225,69 +204,94 @@ asset_target() {   # asset_target <kind> <role> <name> → 设备侧落点
     esac
 }
 
-# 版本检查 + 下载 + 校验 + 原子替换。只处理 payload.assets[] 里列出的资产。
-# 需要 do_fetch 已设置 _base / _dev / _key。
+download_asset() {
+    _ts="$(date +%s)"
+    _sig="$(hmac_hex "$_key" "$_dev
+$_ts
+$_apath")"
+    if ! fetch_one "${_base%/}$_apath" "$_stage/asset.gz" "$_dev" "$_ts" "$_sig"; then
+        log "asset_fetch_failed:$_name"; return 1
+    fi
+    if ! $_gunzip "$_stage/asset.gz" > "$_stage/asset.raw" 2>/dev/null; then
+        log "asset_gunzip_failed:$_name"; return 1
+    fi
+    if [ "$(sha256sum "$_stage/asset.raw" | awk '{print $1}')" != "$_sha" ]; then
+        log "asset_sha_mismatch:$_name"; return 1
+    fi
+    [ -f "$_target" ] && cp -f "$_target" "$_target.prev" 2>/dev/null
+    if ! cp "$_stage/asset.raw" "$_target.tmp" || ! mv -f "$_target.tmp" "$_target"; then
+        rm -f "$_target.tmp"
+        log "asset_apply_failed:$_name"; return 1
+    fi
+    chmod 644 "$_target" 2>/dev/null || true
+    ASSETS_CHANGED=1
+    log "asset_updated:$_name:rev=$_rev:kind=$_kind:role=${_role:-none}"
+}
+
+# 只有显式清单可以撤销规则。旧版配置缺少 assets 时保持本地文件。
 sync_assets() {
     _ap="$1"
-    [ -r "$_ap" ] || return 1
-    have jsonfilter || { log "missing_dependency:jsonfilter"; return 1; }
-    _names="$(jsonfilter -i "$_ap" -e '@.assets[*].name' 2>/dev/null)"
-    [ -n "$_names" ] || return 0
+    _list="$(jsonfilter -i "$_ap" -e '@.assets' 2>/dev/null)"
+    case "$_list" in
+        '') return 0 ;;
+        '[]'|'[ ]') _names='' ;;
+        '['*']') _names="$(jsonfilter -i "$_ap" -e '@.assets[*].name' 2>/dev/null)" || return 1
+                 [ -n "$_names" ] || return 1 ;;
+        *) return 1 ;;
+    esac
     if have gunzip; then _gunzip="gunzip -c"; else _gunzip="gzip -dc"; fi
-
-    mkdir -p "$MIHOMO_DIR/ruleset" 2>/dev/null || true
-    _stage="$(mktemp -d "${TMPDIR:-/tmp}/f50pro-assets.XXXXXX" 2>/dev/null)" || return 1
-
+    mkdir -p "$MIHOMO_DIR/ruleset" || return 1
+    _stage="$_tmp"
+    _roles=''
+    : > "$_stage/versions" || return 1
+    _jfa() { jsonfilter -i "$_ap" -e "@.assets[@.name='$_name'].$1" 2>/dev/null | head -1; }
     for _name in $_names; do
-        case "$_name" in ''|*[!A-Za-z0-9._-]*) log "asset_name_invalid"; continue ;; esac
-        _jfa() { jsonfilter -i "$_ap" -e "@.assets[@.name='$_name'].$1" 2>/dev/null | head -1; }
+        case "$_name" in ''|.*|*[!A-Za-z0-9._-]*) log "asset_name_invalid"; return 1 ;; esac
+        _engine="$(_jfa engine)"
+        case "$_engine" in ''|mihomo) : ;; *) continue ;; esac
         _kind="$(_jfa kind)"
         _role="$(_jfa role)"
-        _engine="$(_jfa engine)"
         _rev="$(_jfa rev)"
         _sha="$(_jfa sha256)"
         _apath="$(_jfa path)"
-        # 引擎不认识的资产直接跳过（未来同一平台可能有 sing-box 等其它引擎）
-        case "$_engine" in
-            ""|mihomo) : ;;
-            *) log "asset_engine_skip:$_name:$_engine"; continue ;;
-        esac
-        _target="$(asset_target "$_kind" "$_role" "$_name")" \
-            || { log "asset_unsupported:$_name:kind=$_kind:role=${_role:-missing}"; continue; }
-        [ -n "$_apath" ] || { log "asset_path_missing:$_name"; continue; }
-
-        # 版本一致且文件在 → 跳过（15 分钟一次的常态路径）
-        if [ -f "$_target" ] && [ -n "$_rev" ] \
-           && [ "$(av_get "$_name" rev)" = "$_rev" ] \
-           && [ "$(av_get "$_name" sha256)" = "$_sha" ]; then
-            continue
+        _target="$(asset_target "$_kind" "$_role" "$_name")" || { log "asset_unsupported:$_name"; return 1; }
+        if [ "$_kind" = rule-provider ]; then
+            case " $_roles " in *" $_role "*) log "asset_role_conflict:$_role"; return 1 ;; esac
+            _roles="$_roles $_role"
         fi
-
-        _ts="$(date +%s)"
-        _sig="$(hmac_hex "$_key" "$_dev
-$_ts
-$_apath")"
-        if ! fetch_one "${_base%/}$_apath" "$_stage/$_name.gz" "$_dev" "$_ts" "$_sig"; then
-            log "asset_fetch_failed:$_name"; continue
+        [ -n "$_apath" ] && [ -n "$_rev" ] && [ -n "$_sha" ] || return 1
+        # 按下发顺序记录实际文件版本。下载失败保留仍可用的旧版，下一轮重试。
+        _old=''
+        if [ -f "$_target" ] && [ -r "$AV_FILE" ]; then
+            _actual="$(sha256sum "$_target" | awk '{print $1}')"
+            _old="$(awk -v n="$_name" -v h="$_actual" '$1==n && $3==h {print; exit}' "$AV_FILE")"
         fi
-        if ! $_gunzip "$_stage/$_name.gz" > "$_stage/$_name.raw" 2>/dev/null; then
-            log "asset_gunzip_failed:$_name"; continue
+        _line="$_name $_rev $_sha"
+        if [ "$_old" != "$_line" ] && ! download_asset; then
+            [ -n "$_old" ] || continue
+            _line="$_old"
         fi
-        _got="$(sha256sum "$_stage/$_name.raw" 2>/dev/null | awk '{print $1}')"
-        if [ -n "$_sha" ] && [ "$_got" != "$_sha" ]; then
-            log "asset_sha_mismatch:$_name"; continue
+        if [ "$_kind" = rule-provider ] && [ ! -f "$_target.managed" ]; then
+            : > "$_target.managed" || return 1
         fi
-
-        [ -f "$_target" ] && cp -f "$_target" "$_target.prev" 2>/dev/null
-        if ! mv -f "$_stage/$_name.raw" "$_target" 2>/dev/null; then
-            log "asset_apply_failed:$_name"; continue
-        fi
-        chmod 644 "$_target" 2>/dev/null || true
-        av_put "$_name" "${_rev:-0}" "$_got"
-        ASSETS_CHANGED=1
-        log "asset_updated:$_name:rev=${_rev:-?}:kind=$_kind:role=${_role:-none}"
+        printf '%s\n' "$_line" >> "$_stage/versions" || return 1
     done
-    rm -rf "$_stage"
+    for _role in allow deny allow-ipcidr deny-ipcidr; do
+        case " $_roles " in *" $_role "*) continue ;; esac
+        _target="$(asset_target rule-provider "$_role" '')"
+        [ -f "$_target" ] || continue
+        # 旧版本未标记接管，用版本表识别旧文件，保留未接管的配网基线。
+        if [ ! -f "$_target.managed" ]; then
+            [ -r "$AV_FILE" ] || continue
+            _actual="$(sha256sum "$_target" | awk '{print $1}')"
+            awk -v h="$_actual" '$3==h {found=1} END {exit !found}' "$AV_FILE" || continue
+        fi
+        rm -f "$_target" "$_target.prev" "$_target.managed" || return 1
+        ASSETS_CHANGED=1
+    done
+    if ! cmp -s "$_stage/versions" "$AV_FILE"; then
+        cp "$_stage/versions" "$AV_FILE.tmp" && mv -f "$AV_FILE.tmp" "$AV_FILE" || return 1
+    fi
     return 0
 }
 
@@ -343,7 +347,8 @@ $_sig_path")"
     fi
     # 资产是"尽力而为"：单个失败不影响已成功的配置，下一轮会重试（版本号未推进）
     if ! sync_assets "$_tmp/payload"; then
-        log "assets_sync_failed"
+        rm -f "$CFG_DIR/.config.sha256"
+        rm -rf "$_tmp"; state_write error "assets_sync_failed"; log "assets_sync_failed"; return 1
     fi
     rm -rf "$_tmp"
 

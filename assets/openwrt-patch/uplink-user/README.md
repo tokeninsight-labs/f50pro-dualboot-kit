@@ -106,6 +106,10 @@ UPLINK_IPSEC_PSK=
 /etc/f50pro/uplink/pubkey.usign    # usign 公钥
 ```
 
+`scripts/kit.py provision-openwrt` 和独立配网脚本共用 `--device-code`、`--cfg-url`、
+`--cfg-device-key-file`、`--cfg-pubkey-file`、`--cfg-interval`、`--geodata-dir` 和 `--base-whitelist-file`。
+首次启用拉取时须提供对应的两行 usign 配置公钥。省略公钥会保留已有文件，固件更新密钥独立管理。
+
 ```sh
 f50pro-cfgpull.sh            # 拉一次
 f50pro-cfgpull.sh render f.json  # 只渲染本地 payload（排障）
@@ -125,7 +129,9 @@ f50pro-cfgpull.sh render f.json  # 只渲染本地 payload（排障）
 ```yaml
 rules:
   - RULE-SET,uplink-deny,wan         # ① 例外：不许走专线 → 回直连
+  - RULE-SET,uplink-deny-ipcidr,wan
   - RULE-SET,uplink-allow,<exit>     # ② 长尾补充：允许走专线
+  - RULE-SET,uplink-allow-ipcidr,<exit>
   - GEOSITE,geolocation-!cn,<exit>   # ③ 基线：绝大多数海外站（无 GeoSite.dat 时跳过本行）
   - GEOIP,!CN,<exit>,no-resolve      # ④ IP 兜底：游戏/App 直连 IP
   - MATCH,wan                        # ⑤ 其余直连（国内）
@@ -135,7 +141,8 @@ rules:
 - `uplink-deny` / `uplink-allow` 是 **file 型 rule-provider**，由 cfgpull 从管理端资产写入；
   文件名由资产的 `role` 决定（`allow` → `uplink-allow.yaml`，`deny` → `uplink-deny.yaml`），
   **设备不靠资产名猜用途**；文件不存在则对应 provider 与规则都不输出（老设备行为不变）。
-- 目录里只认 `uplink-allow.yaml` / `uplink-deny.yaml`；旧名（`f50-oversea` / `f50-deny`）已废弃。
+- 域名使用 `allow` 和 `deny`。网段使用 `allow-ipcidr` 和 `deny-ipcidr`，对应 `behavior: ipcidr`。每个角色只接收一个文件。
+- 显式 `assets` 数组撤销缺席的受管规则，空数组撤销全部受管规则。缺少该字段时保留旧规则。配网基线首次被接管前保留。
 - `engine` 不是 `mihomo` 的资产会被跳过（未来同平台可能有 sing-box 等引擎）。
 - 热重载走 mihomo 的 `external-controller`（`127.0.0.1:9091`，secret 在
   `/etc/f50pro/uplink/mihomo/.api.secret`，0600）；不可用时 `reload-assets` 自动退化为重启。
@@ -146,7 +153,7 @@ payload 里的 `assets[]` 是**版本索引**（`name` / `kind` / `rev` / `sha25
 
 | kind | 落点 | 生效方式 |
 |---|---|---|
-| `rule-provider` | `/etc/f50pro/uplink/mihomo/ruleset/<name>.yaml` | `reload-assets` → mihomo 热重载（毫秒级） |
+| `rule-provider` | `/etc/f50pro/uplink/mihomo/ruleset/uplink-<role>.yaml` | `reload-assets` → mihomo 热重载（毫秒级） |
 | `geodata` | `/etc/f50pro/uplink/mihomo/<name>`（`GeoSite.dat` / `Country.mmdb`） | 同上；失败则重启 mihomo（1–2s） |
 
 - **只下载 rev 或 sha256 变了的资产**（本地缓存 `/etc/f50pro/uplink/assets.versions`：
@@ -162,7 +169,8 @@ payload 里的 `assets[]` 是**版本索引**（`name` / `kind` / `rev` / `sha25
 `/v1/device/{device_id}/status`（同样 HMAC 签名，覆盖路径）。
 
 可选的 `REPORT_INTERVAL`（默认 300 秒）与 `F50PRO_CLIENT_VERSION` 写在 `cfgpull.conf` 里。
-后台「设备 → 状态」可以看到在线/离线、链路状态、当前出口、规则数与配置是否同步。
+`asset_count` 与 `assets_sha256` 来自同一份 `assets.versions` 快照。每行按下发顺序记录 `name rev sha256`，以 LF 结尾。
+下载失败时保留校验通过的旧版本，缺失文件不计数。服务端可独立核对配置指纹和资产版本。
 
 ## 安装
 

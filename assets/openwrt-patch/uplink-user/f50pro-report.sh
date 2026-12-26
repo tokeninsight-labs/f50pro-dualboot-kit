@@ -141,16 +141,22 @@ do_report() {
 
     _exit_count="$(jsonfilter -i "$CFG_DIR/exits.json" -e '@.exits[*].id' 2>/dev/null | wc -l | tr -d ' ')"
     case "$_exit_count" in ''|*[!0-9]*) _exit_count=0 ;; esac
-    # 已同步的资产条数（rule-provider + geodata）；0 表示还没拉到任何资产
-    _asset_count="$(awk 'NF{n++} END{print n+0}' "$CFG_DIR/assets.versions" 2>/dev/null || echo 0)"
+    # 与拉取器原子替换的版本清单取同一份快照。
+    _tmp="$(mktemp /tmp/f50pro-report.XXXXXX 2>/dev/null)" || return 1
+    _asset_count=0
+    _assets_sha=''
+    if [ -r "$CFG_DIR/assets.versions" ]; then
+        cat "$CFG_DIR/assets.versions" > "$_tmp" || { rm -f "$_tmp"; return 1; }
+        _asset_count="$(awk 'NF{n++} END{print n+0}' "$_tmp")"
+        _assets_sha="$(sha256sum "$_tmp" | awk '{print $1}')"
+    fi
 
     _uptime="$(cut -d. -f1 /proc/uptime 2>/dev/null || printf '0')"
     case "$_uptime" in ''|*[!0-9]*) _uptime=0 ;; esac
     _ver="$(conf_get F50PRO_CLIENT_VERSION)"
 
-    _tmp="$(mktemp /tmp/f50pro-report.XXXXXX 2>/dev/null)" || return 1
     cat > "$_tmp" <<EOF
-{"state":"$(json_esc "$_state")","error":"$(json_esc "$_error")","mode":"$(json_esc "$_mode")","iface":"$(json_esc "$_iface")","enabled":$_enabled,"feature_allowed":$_allowed,"config_sha256":"$(json_esc "$_sha")","config_age_sec":$_age,"selected_exit_id":"$(json_esc "$_sel")","exit_count":$_exit_count,"asset_count":$_asset_count,"client_version":"$(json_esc "$_ver")","uptime_sec":$_uptime}
+{"state":"$(json_esc "$_state")","error":"$(json_esc "$_error")","mode":"$(json_esc "$_mode")","iface":"$(json_esc "$_iface")","enabled":$_enabled,"feature_allowed":$_allowed,"config_sha256":"$(json_esc "$_sha")","config_age_sec":$_age,"selected_exit_id":"$(json_esc "$_sel")","exit_count":$_exit_count,"asset_count":$_asset_count,"assets_sha256":"$_assets_sha","client_version":"$(json_esc "$_ver")","uptime_sec":$_uptime}
 EOF
 
     _path="/v1/device/$_dev/status"

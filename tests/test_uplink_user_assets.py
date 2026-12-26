@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -227,6 +228,8 @@ def test_deny_rule_precedes_oversea_rule(sandbox: dict[str, Path]) -> None:
     _write_exits(sandbox, None)
     ruleset = sandbox["cfg"] / "mihomo" / "ruleset"
     ruleset.mkdir(parents=True, exist_ok=True)
+    for role in ("deny", "allow"):
+        (ruleset / f"uplink-{role}-ipcidr.yaml").write_text("payload:\n  - '192.0.2.0/24'\n")
     (ruleset / "uplink-deny.yaml").write_text("payload:\n  - '+.bad.example'\n")
     (ruleset / "uplink-allow.yaml").write_text("payload:\n  - '+.google.com'\n")
     (sandbox["cfg"] / "enabled").write_text("1\n")
@@ -234,6 +237,10 @@ def test_deny_rule_precedes_oversea_rule(sandbox: dict[str, Path]) -> None:
     cfg = (sandbox["cfg"] / "mihomo" / "config.yaml").read_text()
     assert "  uplink-deny:\n" in cfg and "  uplink-allow:\n" in cfg
     assert "  - RULE-SET,uplink-deny,wan\n" in cfg
+    assert cfg.count("behavior: ipcidr") == 2
+    assert cfg.count("behavior: domain") == 2
+    assert cfg.index("RULE-SET,uplink-deny-ipcidr,wan") < cfg.index("RULE-SET,uplink-allow,")
+    assert "RULE-SET,uplink-allow-ipcidr,l2tp" in cfg
     deny_at = cfg.index("- RULE-SET,uplink-deny,wan")
     allow_at = cfg.index("- RULE-SET,uplink-allow,")
     assert deny_at < allow_at, "deny 必须排在 oversea 前面"
@@ -731,6 +738,17 @@ def test_cfgpull_syncs_assets_and_skips_unchanged(tmp_path: Path) -> None:
     assert (target.parent / "uplink-deny.yaml.prev").read_text() == raw_v1.decode()
     assert (sandbox["cfg"] / "assets.versions").read_text().split()[1] == "4"
 
+    del payload["assets"]
+    assert _run_cfgpull(sandbox, "fetch").returncode == 0
+    assert target.read_bytes() == raw_v2
+    payload["assets"] = []
+    baseline = target.with_name("uplink-allow.yaml")
+    baseline.write_text("local baseline")
+    assert _run_cfgpull(sandbox, "fetch").returncode == 0
+    assert not target.exists() and not target.with_suffix(".yaml.prev").exists()
+    assert baseline.read_text() == "local baseline"
+    assert (sandbox["cfg"] / "assets.versions").read_bytes() == b""
+
 
 def test_cfgpull_rejects_sha_mismatch(tmp_path: Path) -> None:
     """解压后 sha256 对不上 → 不落盘、不推进版本（下一轮重试）。"""
@@ -748,7 +766,7 @@ def test_cfgpull_rejects_sha_mismatch(tmp_path: Path) -> None:
     r = _run_cfgpull(sandbox, "fetch")
     assert r.returncode == 0, r.stderr
     assert not (sandbox["cfg"] / "mihomo" / "ruleset" / "uplink-deny.yaml").exists()
-    assert not (sandbox["cfg"] / "assets.versions").exists()
+    assert (sandbox["cfg"] / "assets.versions").read_bytes() == b""
 
 
 def test_cfgpull_render_writes_config_exits_and_rules(tmp_path: Path) -> None:
@@ -912,6 +930,7 @@ def test_report_sends_status_without_credentials(tmp_path: Path) -> None:
     assert body["selected_exit_id"] == "hk-01"
     assert body["exit_count"] == 2
     assert body["asset_count"] == 2
+    assert body["assets_sha256"] == hashlib.sha256((cfg / "assets.versions").read_bytes()).hexdigest()
     assert "rules_dns_count" not in body and "rules_ip_count" not in body
     assert body["client_version"] == "9.9.9"
     assert len(body["config_sha256"]) == 64
