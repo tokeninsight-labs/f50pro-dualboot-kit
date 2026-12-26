@@ -215,7 +215,7 @@ ubus call f50pro-uplink status                # 自检
 | 部分 | 状态 |
 |---|---|
 | 状态机 / 路由 / kill-switch / rpcd 协议 / ACL | ✅ 已实现；`provision-openwrt` 自动安装并校验 rpcd 注册 |
-| L2TP 连接器（xl2tpd + ppp + 可选 strongswan） | ⚠️ 代码完成但**未实测**（缺真实服务端参数）；缺依赖返回 `missing_dependency:*` |
+| L2TP 连接器（xl2tpd + ppp + 可选 strongswan） | 已在 OpenWrt 虚拟机验证 IKEv1 PSK 传输模式和 PPP 拨号。需要 swanctl、内核 IPsec 和 nftables XFRM 支持。协商失败时禁止明文拨号 |
 | SIM 槽位 | ⚠️ **保守探测**：厂商方法名未知时返回 `supported:false`，候选有歧义时拒绝调用写接口 |
 
 ### 为什么用 POSIX sh 而不是 ucode

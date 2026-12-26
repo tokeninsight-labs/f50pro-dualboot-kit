@@ -1263,3 +1263,33 @@ def test_geodata_cannot_replace_standalone_executable(tmp_path):
     assert _run_cfgpull(sandbox, "fetch").returncode != 0
     assert "/assets/mihomo.gz" not in hits
     assert core.read_bytes() == b"core"
+
+
+def test_l2tp_ipsec_config(tmp_path: Path) -> None:
+    connector = ASSET_DIR / 'f50pro-uplink-connector.sh'
+    psk = 'test " psk # ' * 4
+    result = subprocess.run(['sh', '-c', '. "$0" >/dev/null; ipsec_config example.test "$1"',
+                             str(connector), psk], cwd=tmp_path, text=True, capture_output=True, check=True)
+    lines = [line.strip() for line in result.stdout.splitlines()]
+    assert 'mode = transport' in lines and 'reqid = 1701' in lines
+    assert all(f'{side}_ts = dynamic[udp/1701]' in lines for side in ('local', 'remote'))
+    assert 'secret = 0x' + psk.encode().hex() in lines
+
+
+@pytest.mark.parametrize('failure', ['', '--load-all', '--initiate', 'tunnel'])
+def test_l2tp_requires_installed_transport(tmp_path: Path, failure: str) -> None:
+    connector = ASSET_DIR / 'f50pro-uplink-connector.sh'
+    result = subprocess.run(['sh', '-c', '''
+. "$0" >/dev/null
+swanctl() {
+    echo "$*" >> calls
+    [ "$1" != "$FAIL" ] || return 1
+    if [ "$1" = --list-sas ]; then
+        if [ "$FAIL" = tunnel ]; then echo 'INSTALLED, TUNNEL'; else echo 'INSTALLED, TRANSPORT'; fi
+    fi
+}
+ipsec_load
+''', str(connector)], cwd=tmp_path, env=dict(os.environ, FAIL=failure), timeout=5)
+    assert (result.returncode == 0) == (not failure)
+    calls = (tmp_path / 'calls').read_text()
+    assert ('--initiate --child f50pro-l2tp' in calls) == (failure != '--load-all')

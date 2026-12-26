@@ -479,7 +479,16 @@ connector() {   # up|down|status
 }
 
 # ---------- 状态机 ----------
-tick() {
+# Portal 操作和定时检查共用同一拨号过程。后台服务不能继承锁。
+tick() (
+    if have flock; then
+        exec 9>"$STATE_DIR/f50pro-uplink.lock" || return 1
+        flock 9 || return 1
+    fi
+    run_tick 9>&-
+)
+
+run_tick() {
     local active=0
     if enabled && feature_allowed; then
         active=1
@@ -521,7 +530,7 @@ tick() {
         _res="$(connector up 2>/dev/null)"
         case "$_res" in
             up|started|ok) : ;;
-            missing_*|not_configured) _err="$_res" ;;
+            missing_*|not_configured|error:ipsec_*) _err="$_res" ;;
             *) _err=l2tp_failed ;;
         esac
     else
