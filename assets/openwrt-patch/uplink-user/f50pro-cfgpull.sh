@@ -152,21 +152,34 @@ render_payload() {   # render_payload <payload.json>
 
     # ---- exits.json（设备侧 SOCKS5 出口池）----
     # payload.exits 已按设备字段（id/label/region/host/port/user/pass）输出
-    _ids="$(jsonfilter -i "$_p" -e '@.exits[*].id' 2>/dev/null)"
+    [ "$(jsonfilter -i "$_p" -t '@.exits' 2>/dev/null)" = array ] || { rm -rf "$_stage"; return 1; }
+    case "$(jf '@.exits')" in
+        '[]'|'[ ]') _ids='' ;;
+        '['*']')
+            _ids="$(jsonfilter -i "$_p" -e '@.exits[*].id' 2>/dev/null)"
+            _count="$(jsonfilter -i "$_p" -e '@.exits[*]' 2>/dev/null | wc -l)"
+            [ -n "$_ids" ] && [ "$(printf '%s\n' "$_ids" | sort -u | wc -l)" -eq "$_count" ] || { rm -rf "$_stage"; return 1; } ;;
+        *) rm -rf "$_stage"; return 1 ;;
+    esac
     _body=""
+    if [ -n "$_ids" ] && printf '%s\n' "$_ids" | grep -Eqv '^[A-Za-z0-9._-]+$'; then
+        rm -rf "$_stage"; return 1
+    fi
     for _id in $_ids; do
-        [ -n "$_id" ] || continue
         _label="$(jf "@.exits[@.id='$_id'].label")"
         _region="$(jf "@.exits[@.id='$_id'].region")"
         _host="$(jf "@.exits[@.id='$_id'].host")"
         _port="$(jf "@.exits[@.id='$_id'].port")"
         _eu="$(jf "@.exits[@.id='$_id'].user")"
         _ep="$(jf "@.exits[@.id='$_id'].pass")"
-        [ -n "$_host" ] || continue
+        case "$_port" in ''|*[!0-9]*) rm -rf "$_stage"; return 1 ;; esac
+        [ -n "$_host" ] && [ "$_port" -gt 0 ] && [ "$_port" -le 65535 ] || { rm -rf "$_stage"; return 1; }
         [ -n "$_body" ] && _body="$_body,"
         _body="$_body{\"id\":\"$(json_esc "$_id")\",\"label\":\"$(json_esc "$_label")\",\"region\":\"$(json_esc "$_region")\",\"host\":\"$(json_esc "$_host")\",\"port\":${_port:-1080},\"user\":\"$(json_esc "$_eu")\",\"pass\":\"$(json_esc "$_ep")\"}"
     done
     _selected="$(jf '@.default_socks5_id')"
+    if [ -z "$_ids" ]; then _selected=''
+    elif ! printf '%s\n' "$_ids" | grep -Fxq -e "$_selected"; then rm -rf "$_stage"; return 1; fi
     printf '{"exits":[%s],"selected":"%s"}\n' "$_body" "$(json_esc "$_selected")" > "$_stage/exits.json" || { rm -rf "$_stage"; return 1; }
 
     # 说明：payload.rules{dns_block,ip_block} 已废弃（无消费者）。访问规则走 assets[]

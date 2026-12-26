@@ -134,11 +134,8 @@ do_report() {
     _now="$(date +%s)"
     case "$_mt" in ''|0|*[!0-9]*) _age=0 ;; *) [ "$_mt" -le "$_now" ] && _age=$((_now - _mt)) ;; esac
 
-    _sel=""
-    [ -r "$CFG_DIR/selected_exit" ] && _sel="$(head -1 "$CFG_DIR/selected_exit" 2>/dev/null)"
-    [ -n "$_sel" ] || _sel="$(ujf '@.exit.id')"
-    [ -n "$_sel" ] || _sel="$(jsonfilter -i "$CFG_DIR/exits.json" -e '@.selected' 2>/dev/null | head -1)"
-
+    # Only the resolved node is current. An empty ID can be an explicit choice.
+    _sel="$(ujf '@.exit.id')"
     _exit_count="$(jsonfilter -i "$CFG_DIR/exits.json" -e '@.exits[*].id' 2>/dev/null | wc -l | tr -d ' ')"
     case "$_exit_count" in ''|*[!0-9]*) _exit_count=0 ;; esac
     # 与拉取器原子替换的版本清单取同一份快照。

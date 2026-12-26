@@ -107,29 +107,41 @@ enabled() { [ -r "$ENABLED_FILE" ] && [ "$(cat "$ENABLED_FILE" 2>/dev/null)" = "
 feature_allowed() { [ "$(cfg UPLINK_FEATURE_ALLOWED 1)" = "1" ]; }
 
 # ---------- 出口节点（SOCKS5 proxy 池）----------
-# 数据源：/etc/f50pro/uplink/exits.json（由签名配置下发写入；见 portal-api.md）
+# 数据源：/etc/f50pro/uplink/exits.json（由签名配置下发写入）
 #   {"exits":[{"id":"hk-01","label":"出口-香港-01","region":"HK","host":"...","port":1080,...}],
 #    "selected":"hk-01"}
 # selected 的用户选择单独存，避免配置更新覆盖用户选择（与 enabled 同思路）。
 exits_ids() { jsonfilter -i "$EXITS_FILE" -e '@.exits[*].id' 2>/dev/null; }
-exits_present() {
-    [ -r "$EXITS_FILE" ] || return 1
-    _ids="$(exits_ids)"
-    [ -n "$_ids" ]
-}
 exit_field() {   # exit_field <id> <field>
     jsonfilter -i "$EXITS_FILE" -e "@.exits[@.id='$1'].$2" 2>/dev/null | head -1
 }
-selected_id() {
-    if [ -r "$SELECTED_FILE" ]; then head -1 "$SELECTED_FILE"; return 0; fi
-    jsonfilter -i "$EXITS_FILE" -e '@.selected' 2>/dev/null | head -1
+# @default is outside the node ID alphabet. Only a valid empty pool overrides a stale preference.
+resolve_exit() {
+    _exit_mode=unavailable; _sid=''; _ov=REJECT
+    [ "$(jsonfilter -i "$EXITS_FILE" -t '@.exits' 2>/dev/null)" = array ] || return 0
+    case "$(jsonfilter -i "$EXITS_FILE" -e '@.exits' 2>/dev/null)" in
+        '[]'|'[ ]') _exit_mode=default; _ov=l2tp; return 0 ;;
+        '['*']') ;;
+        *) return 0 ;;
+    esac
+    [ -n "$(exits_ids)" ] || return 0
+    if [ -e "$SELECTED_FILE" ]; then
+        _sid="$(cat "$SELECTED_FILE" 2>/dev/null)" || return 0
+        if [ "$_sid" = @default ]; then _exit_mode=default; _ov=l2tp; _sid=''; return 0; fi
+    else
+        _sid="$(jsonfilter -i "$EXITS_FILE" -e '@.selected' 2>/dev/null)"
+    fi
+    _exit_mode=invalid
+    case "$_sid" in ''|*[!a-zA-Z0-9._-]*) return 0 ;; esac
+    if [ -n "$(exit_field "$_sid" host)" ] && [ -n "$(exit_field "$_sid" port)" ]; then
+        _exit_mode=node; _ov=exit
+    fi
 }
-emit_exit_obj() {   # 当前出口的公开字段（绝不含 host/port/凭据）
-    _sid="$(selected_id)"
-    [ -n "$_sid" ] || { printf 'null'; return 0; }
+emit_exit_obj() {
+    [ "$_exit_mode" = node ] || { printf 'null'; return 0; }
     _lbl="$(exit_field "$_sid" label)"
     _reg="$(exit_field "$_sid" region)"
-    [ -n "$_lbl" ] || { printf 'null'; return 0; }
+    [ -n "$_lbl" ] || _lbl="$_sid"
     printf '{"id":"%s","label":"%s","region":"%s"}' \
         "$(json_esc "$_sid")" "$(json_esc "$_lbl")" "$(json_esc "$_reg")"
 }
@@ -254,16 +266,8 @@ write_mihomo_config() {
     _tun="$(tun_iface)"
     _wan="$(wan_iface)"
     _ppp="$(ppp_iface)"
-    _ov=l2tp
-    _id="$(selected_id)"
-    if [ -n "$_id" ]; then
-        if [ -n "$(exit_field "$_id" host)" ]; then
-            _ov=exit
-        elif [ "$(jsonfilter -i "$EXITS_FILE" -e '@.exits' 2>/dev/null | tr -d '[:space:]')" != '[]' ]; then
-            # 只有明确下发空池才撤销旧选择，文件丢失或选中节点失效时拒绝降级。
-            _ov=REJECT
-        fi
-    fi
+    resolve_exit
+    _id="$_sid"
     _dom_dns="$(cfg UPLINK_DNS_DOMESTIC '223.5.5.5,119.29.29.29')"
     _over_dns="$(cfg UPLINK_DNS_OVERSEAS 'https://1.1.1.1/dns-query')"
     mkdir -p "$MIHOMO_DIR" 2>/dev/null || return 1
@@ -485,8 +489,40 @@ tick() (
         exec 9>"$STATE_DIR/f50pro-uplink.lock" || return 1
         flock 9 || return 1
     fi
-    run_tick 9>&-
+    if [ "${1:-}" = select ]; then switch_exit 9>&-; else run_tick 9>&-; fi
 )
+
+switch_exit() {
+    local old='' had=0
+    resolve_exit
+    [ "$_exit_mode" != unavailable ] || { echo '{"ok":0,"error":"no_exits"}'; return; }
+    if [ "$choice" != @default ]; then
+        [ -n "$(exits_ids)" ] || { echo '{"ok":0,"error":"no_exits"}'; return; }
+        [ -n "$(exit_field "$choice" host)" ] && [ -n "$(exit_field "$choice" port)" ] || {
+            echo '{"ok":0,"error":"unknown_exit"}'; return
+        }
+    fi
+    if [ -e "$SELECTED_FILE" ]; then
+        old="$(cat "$SELECTED_FILE")" || { echo '{"ok":0,"error":"save_failed"}'; return; }
+        had=1
+    fi
+    save_selection "$choice" || { echo '{"ok":0,"error":"save_failed"}'; return; }
+    if enabled && feature_allowed && { ! run_tick || [ "$(state_get STATE)" = error ] || [ "$(state_get ERROR)" = policy_route_failed ]; }; then
+        if [ "$had" = 1 ]; then save_selection "$old"; else rm -f "$SELECTED_FILE"; fi || {
+            echo '{"ok":0,"error":"save_failed"}'; return
+        }
+        run_tick || true
+        echo '{"ok":0,"error":"apply_failed"}'; return
+    fi
+    resolve_exit
+    printf '{"ok":1,"accepted":true,"current":%s}\n' "$(emit_exit_obj)"
+}
+
+save_selection() {
+    printf '%s\n' "$1" > "$SELECTED_FILE.$$" && mv -f "$SELECTED_FILE.$$" "$SELECTED_FILE" || {
+        rm -f "$SELECTED_FILE.$$"; return 1
+    }
+}
 
 run_tick() {
     local active=0
@@ -542,7 +578,10 @@ run_tick() {
         "$IP" -4 route del default dev "$(ppp_iface)" table 206 metric 10 2>/dev/null || true
         [ -n "$_err" ] || _err=l2tp_down
     fi
-    [ "$_ov" != REJECT ] || _err=invalid_exit
+    case "$_exit_mode" in
+        invalid) _err=invalid_exit ;;
+        unavailable) [ -n "$_err" ] || _err=exit_config_unavailable ;;
+    esac
     state_write up "$_err"
 }
 
@@ -557,6 +596,7 @@ supervise() {
 
 # ---------- 输出（JSON，供 rpcd 与测试使用） ----------
 emit_status() {
+    resolve_exit
     _en=0; enabled && _en=1
     _allowed=false; feature_allowed && _allowed=true
     _configured=false; [ -n "$(cfg UPLINK_L2TP_SERVER '')" ] && _configured=true
@@ -565,11 +605,21 @@ emit_status() {
     _err="$(state_get ERROR)"
     _mode="$(cfg UPLINK_CONNECTOR l2tp)"
     _if="$(tunnel_iface 2>/dev/null || true)"
+    # Passive warning only. Never return log lines or initiate an external probe.
+    if [ "$_exit_mode" = node ] && [ "$_st" = up ] && [ -z "$_err" ] && [ -s "$MIHOMO_LOG" ]; then
+        _mtime="$(stat -c %Y "$MIHOMO_LOG" 2>/dev/null || stat -f %m "$MIHOMO_LOG" 2>/dev/null)"
+        case "$_mtime" in ''|*[!0-9]*) ;;
+            *) if [ "$(( $(date +%s) - _mtime ))" -lt 60 ] &&
+                  tail -n 1 "$MIHOMO_LOG" | grep -q 'level=warning .*] dial exit .* error:'; then
+                   _err=exit_dial_failed
+               fi ;;
+        esac
+    fi
     # socks5 数据面：对外暴露的 iface 是 TUN 设备
     mihomo_running && tun_ready && _if="$(tun_iface)"
-    printf '{"ok":1,"enabled":%s,"feature_allowed":%s,"configured":%s,"state":"%s","mode":"%s","since":%s,"iface":"%s","error":"%s","exit":%s}\n' \
+    printf '{"ok":1,"enabled":%s,"feature_allowed":%s,"configured":%s,"state":"%s","mode":"%s","since":%s,"iface":"%s","error":"%s","exit_mode":"%s","exit":%s}\n' \
         "$_en" "$_allowed" "$_configured" "$_st" "$(json_esc "$_mode")" "$_since" "$(json_esc "${_if:-}")" "$(json_esc "$_err")" \
-        "$(emit_exit_obj)"
+        "$_exit_mode" "$(emit_exit_obj)"
 }
 
 # 独立的回环探针。复用生产配置生成器，以拒绝出站模拟专线故障，不改开关、路由或 DNS。
@@ -609,6 +659,7 @@ verify_split() (
     ln -s "$core" "$dir/split-probe"
     "$dir/split-probe" -t -d "$dir" -f "$MIHOMO_CFG" >"$dir/test.log" 2>&1
     CONFIG_FILE="$dir/config.env"; EXITS_FILE="$dir/exits.json"; SELECTED_FILE="$dir/selected_exit"
+    echo '{"exits":[]}' > "$EXITS_FILE"
     rm -rf "$dir/ruleset"
     mkdir "$dir/ruleset"
     printf "payload:\n  - 'hit.invalid'\n" > "$dir/ruleset/uplink-allow.yaml"
@@ -672,8 +723,9 @@ case "${1:-}" in
         mihomo_apply_assets "${2:-rules}" || exit 1 ;;
     exits)
         _sup=false; _first=1
-        exits_present && _sup=true
-        printf '{"ok":1,"supported":%s,"current":%s,"exits":[' "$_sup" "$(emit_exit_obj)"
+        resolve_exit
+        [ "$_exit_mode" != unavailable ] && [ -n "$(exits_ids)" ] && _sup=true
+        printf '{"ok":1,"supported":%s,"exit_mode":"%s","current":%s,"exits":[' "$_sup" "$_exit_mode" "$(emit_exit_obj)"
         if [ "$_sup" = "true" ]; then
             for _id in $(exits_ids); do
                 [ "$_first" = "1" ] || printf ','
@@ -686,21 +738,16 @@ case "${1:-}" in
         fi
         printf ']}\n' ;;
     set_exit)
-        # 入参：{"id":"<exit id>"}
-        _req="$(cat 2>/dev/null || true)"
-        _want="$(printf '%s' "$_req" | jsonfilter -e '@.id' 2>/dev/null | head -1)"
-        case "$_want" in
-            "") printf '{"ok":0,"error":"invalid_id"}\n'; exit 0 ;;
-        esac
-        exits_present || { printf '{"ok":0,"error":"no_exits"}\n'; exit 0; }
-        _found=0
-        for _id in $(exits_ids); do [ "$_id" = "$_want" ] && _found=1; done
-        [ "$_found" = "1" ] || { printf '{"ok":0,"error":"unknown_exit"}\n'; exit 0; }
-        mkdir -p "$CFG_DIR" 2>/dev/null || true
-        printf '%s\n' "$_want" > "$SELECTED_FILE" 2>/dev/null
-        # 已开启时立刻按新出口重建链路（换配置 + 重启 mihomo）
-        if enabled; then tick; fi
-        printf '{"ok":1,"accepted":true,"current":%s}\n' "$(emit_exit_obj)" ;;
+        req="$(cat)"
+        choice="$(printf '%s' "$req" | jsonfilter -e '@.id' 2>/dev/null)"
+        mode="$(printf '%s' "$req" | jsonfilter -e '@.mode' 2>/dev/null)"
+        if [ "$mode" = default ] && [ -z "$choice" ]; then
+            choice=@default
+        else
+            case "$choice" in ''|*[!a-zA-Z0-9._-]*) echo '{"ok":0,"error":"invalid_id"}'; exit 0 ;; esac
+            [ -z "$mode" ] || { echo '{"ok":0,"error":"invalid_id"}'; exit 0; }
+        fi
+        tick select || echo '{"ok":0,"error":"apply_failed"}' ;;
     diag)
         printf '{"ok":1,"enabled":%s,"state":"%s","error":"%s","tunnel_iface":"%s","connector":"%s","config_present":%s,"mihomo_running":%s,"mihomo_cfg":%s}\n' \
             "$(enabled && echo 1 || echo 0)" \

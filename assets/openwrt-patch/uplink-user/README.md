@@ -24,11 +24,11 @@
 
 | 方法 | 入参 | 返回 |
 |---|---|---|
-| `status` | `{}` | `{ok, enabled, feature_allowed, configured, state:"down"\|"connecting"\|"up"\|"error", mode, since, iface?, error?, exit}` |
+| `status` | `{}` | `{ok, enabled, feature_allowed, configured, state:"down"\|"connecting"\|"up"\|"error", mode, since, iface?, error?, exit_mode, exit}` |
 | `enable` | `{}` | `{ok, accepted:true, enabled:true}` |
 | `disable` | `{}` | `{ok, accepted:true, enabled:false}` |
-| `exits` | `{}` | `{ok, supported, current, exits}`（仅公开字段） |
-| `set_exit` | `{id}` | `{ok, accepted:true, current}` 或 `{ok:0, error}` |
+| `exits` | `{}` | `{ok, supported, exit_mode, current, exits}`（仅公开字段） |
+| `set_exit` | `{id}` 或 `{mode:"default"}` | `{ok, accepted:true, current}` 或 `{ok:0, error}` |
 | `reload` | `{}` | `{ok, reloaded:true}`（管理面） |
 | `diag` | `{}` | `{ok, ...}`（管理面，不含凭据） |
 
@@ -104,7 +104,7 @@ UPLINK_IPSEC_PSK=
 ```
 
 用户开关单独存 `/etc/f50pro/uplink/enabled`（`1`/`0`），**不与配置混在一起**，
-避免配置更新覆盖用户选择。出口选择同样单独存 `/etc/f50pro/uplink/selected_exit`。
+避免配置更新覆盖用户选择。出口选择单独存 `selected_exit`。文件缺省时跟随配置，`@default` 表示用户明确使用专线默认出口，其余值为独立节点 ID（字母、数字、点、横线或下划线）。有效空列表使用专线并保留偏好，配置不可读或节点失效时禁止回落。`exit_mode` 分别为 `default`、`node`、`unavailable` 或 `invalid`。仅 `node` 上报节点 ID。切换失败后回读实际选择。最近一分钟内最后一条内核日志为所选出口拨号错误时，`status.error` 返回 `exit_dial_failed`，不返回日志。无告警不能证明节点可用。
 
 ### 配置拉取（cfgpull）
 
