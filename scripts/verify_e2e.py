@@ -242,7 +242,7 @@ def _parse_openwrt_boot_evidence(out: str) -> dict[str, Any]:
 
 
 def _probe_openwrt(
-    host: str, auth_ctx: AuthContext, check_openclash: bool, *, plan: dict[str, Any] | None = None
+    host: str, auth_ctx: AuthContext, check_openclash: bool, *, check_uplink_split: bool = False, plan: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     report: dict[str, Any] = {
         "reachable": False,
@@ -343,6 +343,9 @@ def _probe_openwrt(
         http_split = _parse_http_split(http_out)
         if http_split:
             report["http_split"] = http_split
+        if check_uplink_split:
+            rc, out, _ = ssh_run(ssh, "/usr/libexec/f50pro-uplink.sh verify-split", check=False, timeout=45)
+            report["uplink_split_ok"] = rc == 0 and out.strip() == "UPLINK_SPLIT_OK"
         if check_openclash:
             oc_rc, oc_out, _ = ssh_run(
                 ssh,
@@ -471,6 +474,7 @@ def evaluate_e2e_checks(
     openwrt: dict[str, Any],
     android: dict[str, Any],
     check_openclash: bool = False,
+    check_uplink_split: bool = False,
     expected_active_os: str = "auto",
     expected_openwrt_slot: str = "_b",
     expected_android_slot: str = "_a",
@@ -521,6 +525,13 @@ def evaluate_e2e_checks(
             test_ow, test_an = True, True
     else:
         test_ow, test_an = need_ow, need_and
+
+    if check_uplink_split and test_ow and need_ow:
+        checks["openwrt_uplink_split"] = (
+            _rec("PASS", "Standalone Mihomo: direct, rule provider and GEOSITE probes passed")
+            if ow_reachable and openwrt.get("uplink_split_ok") is True
+            else _rec("FAIL", "Standalone uplink split probe failed or unavailable")
+        )
 
     # 1. OpenWrt checks
     if not need_ow:
@@ -703,6 +714,8 @@ def evaluate_e2e_checks(
             ports_ok = (":2333" in ports_txt) and (":1146" in ports_txt)
             checks["android_ufi_services"] = _rec("PASS" if ports_ok else "FAIL", "Ports :2333/:1146 listening" if ports_ok else f"Missing listening ports ({ports_txt!r})")
 
+    if check_uplink_split and not check_openclash:
+        checks.pop("openclash_9090", None)
     any_fail = any(c["status"] == "FAIL" for c in checks.values())
     any_target_pass = any(k != "host_route_isolation" and c["status"] == "PASS" for k, c in checks.items())
     overall_status = "FAIL" if (any_fail or not any_target_pass) else "PASS"
@@ -722,6 +735,7 @@ def verify_environment(
     expected_active_os: str = "auto",
     tools_dir: Path = DEFAULT_TOOLS_DIR,
     check_openclash: bool = False,
+    check_uplink_split: bool = False,
     serial: str | None = None,
     out_path: Path | None = None,
     plan_path: Path | None = None,
@@ -796,7 +810,7 @@ def verify_environment(
         raise ValueError("Expected active OS is outside the selected profile")
     include_android_usb = bool(profile and profile["android_root"])
     host_routes = audit_default_routes(include_zte_android=include_android_usb)
-    ow = _probe_openwrt(openwrt_host, ctx, check_openclash, plan=plan_obj) if need_ow else {}
+    ow = _probe_openwrt(openwrt_host, ctx, check_openclash, check_uplink_split=check_uplink_split, plan=plan_obj) if need_ow else {}
     if exp_ow is None or exp_and is None:
         live_ow = str(ow.get("linux_slot") or "").lower()
         if live_ow in ("a", "b"):
@@ -830,6 +844,7 @@ def verify_environment(
         openwrt=ow,
         android=an,
         check_openclash=check_openclash,
+        check_uplink_split=check_uplink_split,
         expected_active_os=active_os,
         expected_openwrt_slot=eff_ow,
         expected_android_slot=eff_and,
@@ -874,6 +889,7 @@ def main() -> int:
     parser.add_argument("--expected-openwrt-slot", choices=["a", "b", "_a", "_b"])
     parser.add_argument("--expected-android-slot", choices=["a", "b", "_a", "_b"])
     parser.add_argument("--openclash", action="store_true")
+    parser.add_argument("--uplink-split", action="store_true")
     parser.add_argument("--adb-serial")
     parser.add_argument("--plan", type=Path, help="Optional flash_plan.json to bind expected Android/OpenWrt A/B slot layout")
     parser.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS_DIR)
@@ -906,6 +922,7 @@ def main() -> int:
         expected_active_os=args.expected_active_os,
         tools_dir=args.tools_dir,
         check_openclash=args.openclash,
+        check_uplink_split=args.uplink_split,
         serial=args.adb_serial,
         out_path=out,
         plan_path=plan_p,

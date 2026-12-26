@@ -1247,3 +1247,19 @@ connect_lac example.test
     else:
         assert calls.read_text().splitlines() == ['disconnect-lac', 'remove-lac', 'add-lac'] + (
             [] if failure == 'add-lac' else ['connect-lac'])
+
+
+def test_geodata_cannot_replace_standalone_executable(tmp_path):
+    payload = _asset_payload([{"name": "mihomo", "kind": "geodata", "rev": 1,
+                               "sha256": "a" * 64, "path": "/assets/mihomo.gz"}])
+    base, hits = _serve_assets(payload, {})
+    sandbox = _cfgpull_sandbox(tmp_path, payload)
+    cfg = sandbox["cfg"]
+    (cfg / "cfgpull.conf").write_text(f"CFGPULL_URL={base}\nCFGPULL_DEVICE_ID=dev1\nCFGPULL_ALLOW_UNSIGNED=1\n")
+    (cfg / "device.key").write_text("00" * 32 + "\n")
+    (cfg / "mihomo").mkdir(exist_ok=True)
+    core = cfg / "mihomo" / "mihomo"
+    core.write_bytes(b"core")
+    assert _run_cfgpull(sandbox, "fetch").returncode != 0
+    assert "/assets/mihomo.gz" not in hits
+    assert core.read_bytes() == b"core"

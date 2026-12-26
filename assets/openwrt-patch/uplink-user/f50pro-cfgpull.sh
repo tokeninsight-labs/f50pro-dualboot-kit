@@ -231,7 +231,8 @@ asset_target() {   # asset_target <kind> <role> <name> → 设备侧落点
                 *) return 1 ;;
             esac
             ;;
-        geodata) printf '%s/%s' "$MIHOMO_DIR" "$3" ;;
+        geodata) [ "$3" != mihomo ] || return 1  # reserved standalone executable
+            printf '%s/%s' "$MIHOMO_DIR" "$3" ;;
         *) return 1 ;;
     esac
 }

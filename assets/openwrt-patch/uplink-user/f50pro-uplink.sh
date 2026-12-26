@@ -392,7 +392,7 @@ start_mihomo() {   # 配置没变就复用，变了才重启
 }
 
 other_mihomo_running() {
-    for _p in $(pidof clash_meta clash 2>/dev/null); do
+    for _p in $(pidof mihomo clash_meta clash 2>/dev/null); do
         _cmd="$(tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null || true)"
         case "$_cmd" in
             *"$MIHOMO_CFG"*) : ;;   # 我们自己
@@ -412,7 +412,7 @@ mihomo_stop() {
     fi
     rm -f "$MIHOMO_PID" "$MIHOMO_DIR/.running.sha256" 2>/dev/null || true
     # pid 文件丢失时兜底：按 cmdline 匹配自己的配置文件，收掉残留（不碰 OpenClash）
-    for _p in $(pidof clash_meta 2>/dev/null); do
+    for _p in $(pidof mihomo clash_meta 2>/dev/null); do
         _cmd="$(tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null || true)"
         case "$_cmd" in
             *"$MIHOMO_CFG"*) kill "$_p" 2>/dev/null || true ;;
@@ -561,8 +561,84 @@ emit_status() {
         "$(emit_exit_obj)"
 }
 
+# 独立的回环探针。复用生产配置生成器，以拒绝出站模拟专线故障，不改开关、路由或 DNS。
+verify_split() (
+    set -e
+    umask 077
+    core="$MIHOMO_DIR/mihomo"
+    [ -x "$core" ] && [ ! -L "$core" ] || exit 1
+    [ -c /dev/net/tun ]
+    have xl2tpd && have xl2tpd-control && have pppd && have curl || exit 1
+    ls /usr/lib/pppd/*/pppol2tp.so >/dev/null
+    "$IP" -4 rule show >/dev/null
+    if enabled && feature_allowed; then
+        mihomo_running && tun_ready || exit 1
+        "$IP" -4 rule show | grep -q 'iif br-lan lookup 205'
+        "$IP" -4 rule show | grep -q 'fwmark 0xf50 lookup 206'
+        "$IP" -4 route show table 205 | grep -Fq "default dev $(tun_iface) "
+        "$IP" -4 route show table 206 | grep -q '^unreachable default'
+    fi
+    probe_pid=
+    dir="$(mktemp -d /tmp/f50-split.XXXXXX)"
+    trap 'if [ -n "${probe_pid:-}" ]; then kill "$probe_pid" 2>/dev/null || true; wait "$probe_pid" || true; fi; rm -rf "$dir"' EXIT
+    trap 'exit 1' INT TERM HUP
+    for db in GeoSite.dat Country.mmdb; do
+        [ -s "$MIHOMO_DIR/$db" ] && [ ! -L "$MIHOMO_DIR/$db" ] || exit 1
+        cp "$MIHOMO_DIR/$db" "$dir/"
+    done
+    # -t alone does not validate a file provider's contents. Use the signed sync snapshot.
+    if [ -f "$CFG_DIR/.sync.sha256" ]; then
+        awk -v root="$MIHOMO_DIR/" 'index($2,root)==1' "$CFG_DIR/.sync.sha256" > "$dir/checks"
+        if [ -s "$dir/checks" ]; then sha256sum -c "$dir/checks" >/dev/null; fi
+    fi
+    # Test the installed providers and selected exit without touching live configuration files.
+    if [ -d "$MIHOMO_DIR/ruleset" ]; then cp -R "$MIHOMO_DIR/ruleset" "$dir/"; fi
+    MIHOMO_DIR="$dir"; MIHOMO_CFG="$dir/config.yaml"
+    write_mihomo_config
+    ln -s "$core" "$dir/split-probe"
+    "$dir/split-probe" -t -d "$dir" -f "$MIHOMO_CFG" >"$dir/test.log" 2>&1
+    CONFIG_FILE="$dir/config.env"; EXITS_FILE="$dir/exits.json"; SELECTED_FILE="$dir/selected_exit"
+    rm -rf "$dir/ruleset"
+    mkdir "$dir/ruleset"
+    printf "payload:\n  - 'hit.invalid'\n" > "$dir/ruleset/uplink-allow.yaml"
+    write_mihomo_config
+    port=$((20000 + $$ % 10000))
+    cat > "$dir/probe.yaml" <<EOF
+mode: rule
+mixed-port: $port
+allow-lan: false
+ipv6: false
+hosts:
+  direct.invalid: 127.0.0.1
+  hit.invalid: 127.0.0.1
+  www.google.com: 127.0.0.1
+proxies:
+  - {name: wan, type: direct, interface-name: lo}
+  - {name: l2tp, type: reject}
+EOF
+    sed -n '/^rule-providers:/,$p' "$MIHOMO_CFG" >> "$dir/probe.yaml"
+    "$dir/split-probe" -d "$dir" -f "$dir/probe.yaml" >"$dir/probe.log" 2>&1 &
+    probe_pid=$!
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "$probe_pid"
+        grep -q "listening at: 127.0.0.1:$port" "$dir/probe.log" && break
+        sleep 1
+    done
+    grep -q "listening at: 127.0.0.1:$port" "$dir/probe.log"
+    probe() {
+        code=$(curl -s --max-time 4 --noproxy '' -x "http://127.0.0.1:$port" -o /dev/null -w '%{http_code}' "http://$1/")
+        [ "$code" = "$2" ]
+        grep -F "$1:80 match $3" "$dir/probe.log" | grep -Fq "using $4"
+    }
+    probe direct.invalid 200 Match wan
+    probe hit.invalid 502 RuleSet l2tp
+    probe www.google.com 502 GeoSite l2tp
+    echo UPLINK_SPLIT_OK
+)
+
 # ---------- 命令 ----------
 case "${1:-}" in
+    verify-split) verify_split ;;
     status)  emit_status ;;
     enable)
         mkdir -p "$CFG_DIR" 2>/dev/null || true
