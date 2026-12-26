@@ -665,7 +665,11 @@ def _serve_assets(payload: dict, assets: dict[str, tuple[int, bytes]]) -> tuple[
             hits.append(self.path)
             name = self.path.rsplit("/", 1)[-1]
             if self.path.endswith("/uplink.json"):
-                return self._send(200, json.dumps(payload).encode())
+                data = json.dumps(payload).encode()
+                etag = '"' + hashlib.sha256(data).hexdigest()[:32] + '"'
+                if self.headers.get("If-None-Match") == etag:
+                    return self._send(304, b"", etag)
+                return self._send(200, data, etag)
             if self.path.endswith("/uplink.json.sig"):
                 return self._send(200, sig)
             for n, (_rev, raw) in assets.items():
@@ -673,8 +677,10 @@ def _serve_assets(payload: dict, assets: dict[str, tuple[int, bytes]]) -> tuple[
                     return self._send(200, gzip.compress(raw))
             return self._send(404, b"")
 
-        def _send(self, code: int, data: bytes):
+        def _send(self, code: int, data: bytes, etag: str = ""):
             self.send_response(code)
+            if etag:
+                self.send_header("ETag", etag)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -764,7 +770,8 @@ def test_cfgpull_rejects_sha_mismatch(tmp_path: Path) -> None:
     )
     (sandbox["cfg"] / "device.key").write_text("00" * 32 + "\n")
     r = _run_cfgpull(sandbox, "fetch")
-    assert r.returncode == 0, r.stderr
+    assert r.returncode != 0
+    assert "assets_incomplete" in (sandbox["state"] / "f50pro-cfgpull.state").read_text()
     assert not (sandbox["cfg"] / "mihomo" / "ruleset" / "uplink-deny.yaml").exists()
     assert (sandbox["cfg"] / "assets.versions").read_bytes() == b""
 
@@ -1041,3 +1048,87 @@ def test_asset_engine_other_is_skipped(tmp_path: Path) -> None:
     r = _run_cfgpull(sandbox, "fetch")
     assert r.returncode == 0, r.stderr
     assert not (sandbox["cfg"] / "mihomo" / "ruleset" / "uplink-deny.yaml").exists()
+
+
+def test_cfgpull_conditional_fetch_and_reload_retry(tmp_path: Path) -> None:
+    import hashlib
+
+    raw = b"test geodata"
+    payload = _asset_payload([{
+        "name": "GeoSite.dat", "kind": "geodata", "rev": 1,
+        "sha256": hashlib.sha256(raw).hexdigest(), "path": "/assets/GeoSite.dat.gz",
+    }])
+    payload.update(version=1, device_id="dev1", exits=[])
+    base, hits = _serve_assets(payload, {"GeoSite.dat": (1, raw)})
+    sandbox = _cfgpull_sandbox(tmp_path, payload)
+    cfg = sandbox["cfg"]
+    (cfg / "cfgpull.conf").write_text(f"CFGPULL_URL={base}\nCFGPULL_DEVICE_ID=dev1\n")
+    (cfg / "device.key").write_text("00" * 32 + "\n")
+    (cfg / "pubkey.usign").write_text("test key\n")
+    usign = sandbox["bin"] / "usign"
+    usign.write_text("#!/bin/sh\nexit 0\n")
+    usign.chmod(0o755)
+    uplink = sandbox["bin"] / "uplink"
+    uplink.write_text('#!/bin/sh\necho "$*" >> "$F50PRO_UPLINK_STATE_DIR/log"\n'
+                      '[ "$1" != reload-assets ] || [ -f "$F50PRO_UPLINK_STATE_DIR/ready" ]\n')
+    uplink.chmod(0o755)
+    env = {"F50PRO_UPLINK_NO_RELOAD": "0", "F50PRO_UPLINK_BIN": str(uplink)}
+    config = "/v1/device/dev1/uplink.json"
+    log = sandbox["state"] / "log"
+
+    def fetch(ok: bool = True) -> None:
+        hits.clear()
+        log.write_text("")
+        r = _run_cfgpull(sandbox, "fetch", env_extra=env)
+        assert (r.returncode == 0) == ok, r.stderr
+
+    fetch(False)
+    assert not (cfg / "etag").exists()
+    assert hits == [config, config + ".sig", "/assets/GeoSite.dat.gz"]
+    (sandbox["state"] / "ready").touch()
+    fetch()
+    assert hits == [config, config + ".sig"]
+    assert log.read_text().splitlines() == ["reload", "reload-assets geodata"]
+    assert (cfg / "config_version").read_text().strip() == "1"
+    fetch()
+    assert hits == [config] and not log.read_text()
+    (cfg / "mihomo" / "GeoSite.dat").unlink()
+    fetch()
+    assert hits == [config, config + ".sig", "/assets/GeoSite.dat.gz"]
+    assert (cfg / "mihomo" / "GeoSite.dat").read_bytes() == raw
+    for change in ({"version": 0}, {"version": 2, "device_id": "dev2"}):
+        payload.update(change)
+        fetch(False)
+        assert not log.read_text() and (cfg / "config_version").read_text().strip() == "1"
+    payload.update(device_id="dev1")
+    fetch()
+    assert hits == [config, config + ".sig"] and log.read_text() == "reload\n"
+    assert (cfg / "config_version").read_text().strip() == "2"
+
+
+def test_cfgpull_daemon_backoff_and_reset(tmp_path: Path) -> None:
+    sandbox = _cfgpull_sandbox(tmp_path, {})
+    # 缺少密钥模拟连续失败。短暂清空配置进入待机，验证恢复周期和下次退避。
+    conf = sandbox["cfg"] / "cfgpull.conf"
+    conf.write_text("CFGPULL_URL=https://example.com\nCFGPULL_DEVICE_ID=dev1\n")
+    script = '''
+        n=0
+        sleep() {
+            echo "$1"
+            n=$((n+1))
+            case "$n" in
+                5) mv "$CONF" "$CONF.saved" ;;
+                6) mv "$CONF.saved" "$CONF" ;;
+                7) exit 0 ;;
+            esac
+        }
+        . "$PULL_SCRIPT"
+    '''
+    env = dict(os.environ, PULL_SCRIPT=str(CFGPULL_SH), F50PRO_UPLINK_CFG_DIR=str(sandbox["cfg"]),
+               F50PRO_UPLINK_STATE_DIR=str(sandbox["state"]), F50PRO_UPLINK_LOGGER="true")
+    r = subprocess.run(["sh", "-c", script, "sh", "daemon"], env=env, text=True,
+                       timeout=10, capture_output=True, check=True)
+    delays = list(map(int, r.stdout.splitlines()))
+    expected = [60, 180, 540, 900, 900, 900, 60]
+    assert len(delays) == len(expected)
+    assert all(base <= actual <= base + 60 for base, actual in zip(expected, delays))

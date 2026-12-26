@@ -115,6 +115,9 @@ f50pro-cfgpull.sh            # 拉一次
 f50pro-cfgpull.sh render f.json  # 只渲染本地 payload（排障）
 ```
 
+- 启动立即检查，默认每 900 秒加 0–60 秒抖动。失败后按 60、180、540、900 秒退避并加抖动，成功后恢复正常周期。
+- curl 在已验签、应用和重载完成后缓存 `etag`。下轮本地校验通过时发送 `If-None-Match`，收到 304 即结束。200 响应的强 ETag 为原始配置 SHA-256 前 32 个十六进制字符加双引号。仅有 uclient-fetch 或 wget 时每轮拉取配置及签名，资产仍按需下载。
+- `config_version` 保存已应用的配置版本，`assets.versions` 保存实际资产版本。旧载荷缺版本时仍验签，不缓存 ETag。
 - 请求签名覆盖 `设备号\n时间戳\n路径`；用 `openssl` 计算，每台设备独立密钥。
 - 响应用 `usign -V` 验签；失败或缺少公钥时**默认拒绝写入**（调试可 `CFGPULL_ALLOW_UNSIGNED=1`）。
 - 渲染是原子的（staging → mv），只写 `config.env` / `exits.json`（访问规则走下面的资产，不再落成 `rules.dns`）；
@@ -154,12 +157,12 @@ payload 里的 `assets[]` 是**版本索引**（`name` / `kind` / `rev` / `sha25
 | kind | 落点 | 生效方式 |
 |---|---|---|
 | `rule-provider` | `/etc/f50pro/uplink/mihomo/ruleset/uplink-<role>.yaml` | `reload-assets` → mihomo 热重载（毫秒级） |
-| `geodata` | `/etc/f50pro/uplink/mihomo/<name>`（`GeoSite.dat` / `Country.mmdb`） | 同上；失败则重启 mihomo（1–2s） |
+| `geodata` | `/etc/f50pro/uplink/mihomo/<name>`（`GeoSite.dat` / `Country.mmdb`） | 重启运行中的 mihomo |
 
-- **只下载 rev 或 sha256 变了的资产**（本地缓存 `/etc/f50pro/uplink/assets.versions`：
+- **只下载缺失、损坏或 rev、sha256 变化的资产**（本地缓存 `/etc/f50pro/uplink/assets.versions`：
   每行 `<name> <rev> <sha256>`）。
 - 下载的是 `.gz`，**校验解压后的 sha256**（与 `assets[].sha256` 比对）才落盘；替换前旧内容留 `.prev`。
-- 单个资产失败**不影响**已成功的配置：版本号不推进，下一轮（默认 900s）自动重试。
+- 单个资产失败时保留可用旧版和已成功的配置，不提交 ETag。重载失败会保留 `.reload-pending`，下轮重试重载。
 - `geodata` 变更必须重启（mihomo 只在启动时加载），`rule-provider` 只热重载。
 
 ### 状态上报

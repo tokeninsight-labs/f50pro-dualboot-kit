@@ -76,12 +76,12 @@ mihomo_apply_assets() {
         printf '{"ok":1,"applied":false,"reason":"not_running"}\n'
         return 0
     fi
-    if mihomo_reload; then
+    if [ "${1:-}" != geodata ] && mihomo_reload; then
         log "mihomo_reloaded"
         printf '{"ok":1,"applied":true,"mode":"reload"}\n'
         return 0
     fi
-    log "mihomo_reload_failed_restart"
+    log "mihomo_restart_assets:${1:-rules}"
     mihomo_stop
     if ensure_mihomo; then
         printf '{"ok":1,"applied":true,"mode":"restart"}\n'
@@ -612,7 +612,7 @@ case "${1:-}" in
         printf '{"ok":1,"reloaded":true}\n' ;;
     reload-assets)
         # 资产更新后调用：热重载 provider，必要时重启（geodata 变更）
-        mihomo_apply_assets || exit 1 ;;
+        mihomo_apply_assets "${2:-rules}" || exit 1 ;;
     exits)
         _sup=false; _first=1
         exits_present && _sup=true
