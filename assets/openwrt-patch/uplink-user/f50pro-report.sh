@@ -9,12 +9,12 @@
 #
 # 用法：
 #   f50pro-report.sh           # 上报一次
-#   f50pro-report.sh daemon    # 常驻：每 REPORT_INTERVAL 秒上报（默认 300）
+#   f50pro-report.sh daemon    # 常驻：每 REPORT_INTERVAL 秒上报（默认 60）
 #
 # 复用 cfgpull 的连接配置（/etc/f50pro/uplink/cfgpull.conf）：
 #   CFGPULL_URL=https://admin.example.com
 #   CFGPULL_DEVICE_ID=645R4678
-#   REPORT_INTERVAL=300
+#   REPORT_INTERVAL=60
 #   CFGPULL_INSECURE=0            # 仅调试
 #
 # 依赖：openssl（HMAC）、jsonfilter、curl/uclient-fetch/wget 任一。
@@ -26,6 +26,7 @@ CONF="$CFG_DIR/cfgpull.conf"
 KEY_FILE="$CFG_DIR/device.key"
 CONFIG_FILE="$CFG_DIR/config.env"
 UPLINK_BIN="${F50PRO_UPLINK_BIN:-/usr/libexec/f50pro-uplink.sh}"
+CFGPULL_BIN="${F50PRO_CFGPULL_BIN:-/usr/libexec/f50pro-cfgpull.sh}"
 LOGGER="${F50PRO_UPLINK_LOGGER:-logger}"
 
 log() { "$LOGGER" -t f50pro-report "$*" 2>/dev/null || true; }
@@ -172,6 +173,10 @@ $_path")"
                 /usr/libexec/f50diag "${_base%/}" "$_dev" "$(conf_get REPORT_DIAGNOSTICS_LAB)" <&3 >/dev/null 2>&1 &
             } 3< "$_reply"
         fi
+        if [ "${1:-}" = sync ]; then
+            _version="$(jsonfilter -i "$_reply" -e '@.config_version' 2>/dev/null)"
+            _digest="$(jsonfilter -i "$_reply" -e '@.config_sha256' 2>/dev/null)"
+        fi
         rm -f "$_tmp" "$_reply"
         return 0
     fi
@@ -180,16 +185,31 @@ $_path")"
     return 1
 }
 
+report_and_sync() {
+    local _version='' _digest=''
+    do_report sync || return 1
+    case "$_version" in ''|0*|*[!0-9]*) return 0 ;; esac
+    [ "${#_version}" -le 19 ] || return 0
+    case "$_digest" in *[!0-9a-f]*) return 0 ;; esac
+    [ -z "$_digest" ] || [ "${#_digest}" = 64 ] || return 0
+    if [ "$_version" = "$(cat "$CFG_DIR/config_version" 2>/dev/null)" ] &&
+       [ -n "$_sha" ] && [ "${_digest:-$_sha}" = "$_sha" ]; then
+        return 0
+    fi
+    # 响应只触发本地拉取器，应用成功后补报一次，不递归拉取。
+    if have flock && [ -x "$CFGPULL_BIN" ] && "$CFGPULL_BIN" fetch >/dev/null; then
+        do_report || true
+    fi
+    return 0
+}
+
 case "${1:-once}" in
-    once|fetch|"") do_report ;;
+    once|fetch|"") report_and_sync ;;
     daemon)
         _interval="$(conf_get REPORT_INTERVAL)"
-        if [ -z "$_interval" ]; then
-            _interval=300
-            [ "$(conf_get REPORT_DIAGNOSTICS)" = 1 ] && _interval=60
-        fi
+        case "$_interval" in ''|0*|*[!0-9]*) _interval=60 ;; esac
         while :; do
-            do_report || true
+            report_and_sync || true
             sleep "$_interval"
         done
         ;;
