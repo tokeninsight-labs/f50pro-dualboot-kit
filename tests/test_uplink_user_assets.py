@@ -31,7 +31,7 @@ ACL = ASSET_DIR / "f50pro-user.acl.json"
 INSTALL = ASSET_DIR / "install.sh"
 
 SHELL_FILES = sorted(
-    p for p in ASSET_DIR.iterdir() if p.is_file() and p.suffix in (".sh", ".rpcd", ".init")
+    p for p in ASSET_DIR.iterdir() if p.is_file() and p.name != "f50pro-wifi.rpcd" and p.suffix in (".sh", ".rpcd", ".init")
 )
 
 
@@ -50,19 +50,18 @@ def test_acl_grants_only_whitelisted_methods() -> None:
 
     assert grp["read"]["ubus"] == {
         "f50pro-repeater": ["status", "scan"],
+        "f50pro-wifi": ["status"],
         "f50pro-sim": ["status"],
         "f50pro-uplink": ["status", "exits"],
-        # rpcd 的 uci 是 ubus 对象：除了下面 "uci" 文件授权，还必须给这些方法（否则 uci.get 一律 Access denied）
-        "uci": ["get"],
     }
     assert grp["write"]["ubus"] == {
         "f50pro-repeater": ["connect", "disconnect"],
+        "f50pro-wifi": ["update"],
         "f50pro-sim": ["set_slot"],
         "f50pro-uplink": ["enable", "disable", "set_exit"],
-        "uci": ["set", "commit"],
     }
-    assert grp["read"]["uci"] == ["wireless"]
-    assert grp["write"]["uci"] == ["wireless"]
+    assert "uci" not in grp["read"]
+    assert "uci" not in grp["write"]
 
 
 def test_acl_never_exposes_admin_surfaces() -> None:
@@ -118,7 +117,7 @@ def sandbox(tmp_path: Path) -> Iterator[dict[str, Path]]:
         d.mkdir(parents=True, exist_ok=True)
 
     (bindir / "logger").write_text("#!/bin/sh\nexit 0\n")
-    # jsonfilter 桩：只实现本脚本用到的四种表达式（macOS 上没有 jsonfilter）
+    # jsonfilter 桩（macOS 上没有 jsonfilter）
     (bindir / "jsonfilter").write_text(
         "#!/usr/bin/env python3\n"
         "import json,re,sys\n"
@@ -126,6 +125,7 @@ def sandbox(tmp_path: Path) -> Iterator[dict[str, Path]]:
         "path=args[args.index('-e')+1] if '-e' in args else ''\n"
         "src=args[args.index('-i')+1] if '-i' in args else None\n"
         "doc=json.load(open(src,encoding='utf-8')) if src else json.load(sys.stdin)\n"
+        "if '-t' in args: print('array' if isinstance(doc.get('exits'), list) else 'invalid'); sys.exit(0)\n"
         "def emit(v):\n"
         "    if v is None: return\n"
         "    print('true' if v is True else ('false' if v is False else v))\n"
@@ -133,8 +133,8 @@ def sandbox(tmp_path: Path) -> Iterator[dict[str, Path]]:
         "    print(json.dumps(doc['exits'])); sys.exit(0)\n"
         "if path == '@.selected':\n"
         "    emit(doc.get('selected')); sys.exit(0)\n"
-        "if path == '@.id':\n"
-        "    emit(doc.get('id')); sys.exit(0)\n"
+        "if re.fullmatch(r'@\\.\\w+', path): emit(doc.get(path[2:])); sys.exit(0)\n"
+        "if path.startswith('@.devices['): emit(doc['devices'][int(path[-2])]); sys.exit(0)\n"
         "if path.endswith('exits[*].id'):\n"
         "    for e in (doc.get('exits') or []): emit(e.get('id'))\n"
         "    sys.exit(0)\n"
@@ -221,7 +221,7 @@ def test_enabled_without_any_exit_still_serves_domestic(sandbox: dict[str, Path]
 def test_tunnel_up_routes_through_tun_for_split(sandbox: dict[str, Path]) -> None:
     """L2TP 起来后入口仍是 TUN（分流在 mihomo 内部做），不是把默认路由直接指 ppp0。"""
     _add_mihomo_stub(sandbox)
-    _write_exits(sandbox, None)
+    _write_exits(sandbox, {"exits": []})
     (sandbox["cfg"] / "enabled").write_text("1\n")
     (sandbox["cfg"] / "config.env").write_text("UPLINK_L2TP_SERVER=1.2.3.4\n")
     _run_dataplane(sandbox, ["reload"], stub_tun=True)
@@ -237,7 +237,7 @@ def test_tunnel_up_routes_through_tun_for_split(sandbox: dict[str, Path]) -> Non
 def test_deny_rule_precedes_oversea_rule(sandbox: dict[str, Path]) -> None:
     """deny 必须排在 oversea 之前：命中即回直连，不能被后面的 allow 抢走。"""
     _add_mihomo_stub(sandbox)
-    _write_exits(sandbox, None)
+    _write_exits(sandbox, {"exits": []})
     ruleset = sandbox["cfg"] / "mihomo" / "ruleset"
     ruleset.mkdir(parents=True, exist_ok=True)
     for role in ("deny", "allow"):
@@ -290,10 +290,18 @@ def test_reload_assets_falls_back_to_restart(sandbox: dict[str, Path]) -> None:
 
 
 def test_enable_disable_writes_flag(sandbox: dict[str, Path]) -> None:
-    out = _run_uplink(sandbox, ["enable"])
+    assert _run_uplink(sandbox, ["enable"])["error"] == "not_configured"
+    cfg = sandbox["cfg"] / "config.env"
+    cfg.write_text("UPLINK_FEATURE_ALLOWED=0\nUPLINK_L2TP_SERVER=vpn.example\n")
+    assert _run_uplink(sandbox, ["enable"])["error"] == "not_allowed"
+    st = _run_uplink(sandbox, ["status"])
+    assert st["feature_allowed"] is False and st["configured"] is True and not st["enabled"]
+    cfg.write_text("UPLINK_FEATURE_ALLOWED=1\nUPLINK_L2TP_SERVER=vpn.example\n")
+    _add_mihomo_stub(sandbox)
+    out = _run_dataplane(sandbox, ["enable"])
     assert out["accepted"] is True and out["enabled"] is True
     assert (sandbox["cfg"] / "enabled").read_text().strip() == "1"
-    out = _run_uplink(sandbox, ["disable"])
+    out = _run_dataplane(sandbox, ["disable"])
     assert out["accepted"] is True and out["enabled"] is False
     assert (sandbox["cfg"] / "enabled").read_text().strip() == "0"
 
@@ -368,6 +376,7 @@ def _run_stdin(sandbox: dict[str, Path], args: list[str], payload: str) -> dict:
     env["F50PRO_UPLINK_STATE_DIR"] = str(sandbox["state"])
     env["F50PRO_UPLINK_CFG_DIR"] = str(sandbox["cfg"])
     env["F50PRO_UPLINK_CONNECTOR"] = str(sandbox["tmp"] / "no-connector")
+    env["IPLOG"] = str(sandbox["tmp"] / "ip.log")
     r = subprocess.run(["sh", str(UPLINK_SH), *args], input=payload,
                        capture_output=True, text=True, env=env)
     assert r.returncode == 0, r.stderr
@@ -588,6 +597,9 @@ args = sys.argv[1:]
 expr = args[args.index('-e') + 1] if '-e' in args else ''
 src = args[args.index('-i') + 1] if '-i' in args else None
 doc = json.load(open(src, encoding='utf-8')) if src else json.load(sys.stdin)
+if '-t' in args:
+    print('array' if isinstance(doc.get('exits'), list) else 'invalid')
+    sys.exit(0)
 
 def emit(v):
     if v is None:
@@ -972,6 +984,9 @@ def test_report_sends_status_without_credentials(tmp_path: Path) -> None:
     log = (tmp_path / "curl.log").read_text()
     assert "/v1/device/645R4678/status" in log
     assert "X-F50-Sig:" in log
+    uplink.write_text("#!/bin/sh\necho '{\"ok\":1,\"exit_mode\":\"default\",\"exit\":null}'\n")
+    subprocess.run(["sh", str(REPORT_SH), "once"], env=env, check=True)
+    assert json.loads(capture.read_text())["selected_exit_id"] == ""
 
 
 def test_report_without_config_is_noop(tmp_path: Path) -> None:
@@ -1011,7 +1026,7 @@ def _render_config_for_test(sandbox: dict[str, Path], *, exits: dict | None = EX
 @pytest.mark.parametrize("proxy", [True, False])
 def test_ppp_failure_and_recovery_leave_direct_path_intact(sandbox, proxy):
     _add_mihomo_stub(sandbox)
-    _write_exits(sandbox, EXITS_DOC if proxy else None)
+    _write_exits(sandbox, EXITS_DOC if proxy else {"exits": []})
     connector = sandbox["tmp"] / "no-connector"
     connector.write_text("#!/bin/sh\necho started\n")
     connector.chmod(0o755)
@@ -1049,7 +1064,9 @@ def test_invalid_exit_cannot_silently_use_bare_ppp(sandbox, exits):
     cfg = _render_config_for_test(sandbox, exits=exits, provider=True, geodata=True)
     assert "RULE-SET,uplink-allow,REJECT" in cfg and "GEOSITE,geolocation-!cn,REJECT" in cfg
     assert "MATCH,wan" in cfg and "dns-query#REJECT" in cfg
-    assert _run_dataplane(sandbox, ["status"])["error"] == "invalid_exit"
+    assert _run_dataplane(sandbox, ["exits"])["exit_mode"] == ("invalid" if exits else "unavailable")
+    if exits:
+        assert _run_dataplane(sandbox, ["status"])["error"] == "invalid_exit"
 
 
 def test_explicit_empty_pool_allows_ppp_and_preserves_selection(sandbox):
@@ -1061,7 +1078,8 @@ def test_explicit_empty_pool_allows_ppp_and_preserves_selection(sandbox):
 
 def test_policy_priority_conflict_does_not_replace_foreign_rule(sandbox):
     (sandbox["tmp"] / "ip.log.rules").write_text("10502: from all lookup 77\n")
-    _run_uplink(sandbox, ["enable"])
+    (sandbox["cfg"] / "config.env").write_text("UPLINK_L2TP_SERVER=vpn.example\n")
+    assert _run_uplink(sandbox, ["enable"])["error"] == "apply_failed"
     assert (sandbox["tmp"] / "ip.log").read_text().strip() == "ip -4 rule show"
     assert _run_uplink(sandbox, ["status"])["error"] == "policy_route_failed"
 
@@ -1293,3 +1311,82 @@ ipsec_load
     assert (result.returncode == 0) == (not failure)
     calls = (tmp_path / 'calls').read_text()
     assert ('--initiate --child f50pro-l2tp' in calls) == (failure != '--load-all')
+
+
+def test_data_sim_job(sandbox):
+    ubus = sandbox['bin'] / 'ubus'
+    ubus.write_text('''#!/bin/sh
+case "$*" in
+  '-v list mu300dash') echo '"data_sim_set": {"target":"String"}' ;;
+  'call mu300dash data_sim_get {}') echo "$INFO" ;;
+  'call mu300dash data_sim_set {"target":"1"}') echo "$START" ;;
+  'call mu300dash data_sim_status {"id":"job1234567"}') echo '{"ok":1,"state":"done","snapshot":{"private":1}}' ;;
+  *) exit 1 ;;
+esac
+''')
+    ubus.chmod(0o755)
+    info = dict(ok=1, ready=True, actual_sim=0, saved_sim=1, devices=['a', 'b'], data_connected=True)
+    def call(method, **args):
+        env = dict(os.environ, PATH=f"{sandbox['bin']}:{os.environ['PATH']}", INFO=json.dumps(info), START=json.dumps(start))
+        return json.loads(subprocess.check_output(['sh', SIM_RPCD, 'call', method], env=env, text=True, input=json.dumps(args)))
+    start = dict(ok=1, started=1, id='job1234567')
+    status = call('status')
+    assert status['current_slot'] == 1 and status['available_slots'] == [1, 2]
+    assert call('set_slot', slot=2)['job_id'] == start['id']
+    assert call('set_slot', slot=1)['error'] == 'invalid_slot'
+    assert call('set_slot', slot=22)['error'] == 'invalid_slot'
+    start['ok'] = 0
+    assert call('set_slot', slot=2)['error'] == 'call_failed'
+    info['actual_sim'] = 1
+    result = call('status', job_id=start['id'])
+    assert result['current_slot'] == 2 and result['job_state'] == 'done' and 'snapshot' not in result
+    info['devices'][1] = ''
+    assert call('set_slot', slot=1)['ok'] == 0 and not call('status')['supported']
+
+
+def test_explicit_default_survives_reassignment_and_switches_back(sandbox):
+    _write_exits(sandbox)
+    select = lambda doc: _run_stdin(sandbox, ['set_exit'], json.dumps(doc))
+    assert select({'id': 'hk-01', 'mode': 'default'})['error'] == 'invalid_id'
+    assert select({'id': '@default'})['error'] == 'invalid_id'
+    assert select({'mode': 'default'})['current'] is None
+    _write_exits(sandbox, {'exits': []})
+    pool = _run_uplink(sandbox, ['exits'])
+    assert not pool['supported'] and pool['exit_mode'] == 'default'
+    cfg = _render_config_for_test(sandbox, exits=dict(EXITS_DOC, selected='jp-02'), provider=True)
+    assert 'dns-query#l2tp' in cfg and 'RULE-SET,uplink-allow,l2tp' in cfg and 'type: socks5' not in cfg
+    assert _run_uplink(sandbox, ['status'])['exit_mode'] == 'default'
+    result = _run_dataplane(sandbox, ['set_exit'], payload='{"id":"jp-02"}')
+    assert result['current']['id'] == 'jp-02'
+    assert 'dns-query#exit' in (sandbox['cfg'] / 'mihomo/config.yaml').read_text()
+
+
+def test_failed_exit_apply_restores_previous_preference(sandbox):
+    _write_exits(sandbox)
+    (sandbox['cfg'] / 'enabled').write_text('1\n')
+    (sandbox['tmp'] / 'ip.log.rules').write_text('10502: from all lookup 77\n')
+    assert _run_stdin(sandbox, ['set_exit'], '{"mode":"default"}')['error'] == 'apply_failed'
+    assert not (sandbox['cfg'] / 'selected_exit').exists()
+    assert _run_uplink(sandbox, ['exits'])['current']['id'] == 'hk-01'
+
+
+@pytest.mark.parametrize('pool', [None, '[]', [{}], [{'id': 'bad', 'port': 1080}]])
+def test_malformed_pool_keeps_last_good_config(tmp_path, pool):
+    payload = dict(CFGPULL_PAYLOAD, exits=pool)
+    sb = _cfgpull_sandbox(tmp_path, payload)
+    target = sb['cfg'] / 'exits.json'
+    target.write_text(json.dumps(EXITS_DOC))
+    assert _run_cfgpull(sb, 'render', str(sb['payload'])).returncode != 0
+    assert json.loads(target.read_text()) == EXITS_DOC
+
+
+def test_exit_failure_warning_is_temporary_and_private(sandbox):
+    _write_exits(sandbox)
+    (sandbox['state'] / 'f50pro-uplink.state').write_text('STATE=up\nERROR=\n')
+    log = sandbox['state'] / 'f50pro-uplink-mihomo.log'
+    log.write_text('level=warning msg="[TCP] dial exit (match Match/) error: private-detail"\n')
+    st = _run_uplink(sandbox, ['status'])
+    assert st['error'] == 'exit_dial_failed' and 'private-detail' not in str(st)
+    assert st['exit']['id'] == 'hk-01'
+    os.utime(log, (1, 1))
+    assert not _run_uplink(sandbox, ['status'])['error']

@@ -1394,6 +1394,7 @@ UPLINK_USER_FILES: tuple[tuple[str, str, int], ...] = (
     ("f50pro-report.sh", "/usr/libexec/f50pro-report.sh", 0o755),
     ("f50pro-report.init", "/etc/init.d/f50pro-report", 0o755),
     ("f50pro-uplink.rpcd", "/usr/libexec/rpcd/f50pro-uplink", 0o755),
+    ("f50pro-wifi.rpcd", "/usr/libexec/rpcd/f50pro-wifi", 0o755),
     ("f50pro-sim.rpcd", "/usr/libexec/rpcd/f50pro-sim", 0o755),
     ("f50pro-uplink.sh", "/usr/libexec/f50pro-uplink.sh", 0o755),
     ("f50pro-uplink-connector.sh", "/usr/libexec/f50pro-uplink-connector.sh", 0o755),
@@ -1431,6 +1432,7 @@ def _ensure_uplink_user(
         "sh -n /usr/libexec/f50pro-uplink.sh && "
         "sh -n /usr/libexec/f50pro-uplink-connector.sh && "
         "sh -n /usr/libexec/rpcd/f50pro-uplink && "
+        "ucode /usr/libexec/rpcd/f50pro-wifi list >/dev/null && "
         "sh -n /usr/libexec/rpcd/f50pro-sim && "
         "sh -n /etc/init.d/f50pro-uplink",
         timeout=30,
@@ -1453,18 +1455,18 @@ def _ensure_uplink_user(
     finally:
         ssh_run(ssh, f"rm -rf {UPLINK_USER_STAGE}", check=False, timeout=15)
 
-    # rpcd must register both plugins before we can claim the feature is live.
+    # rpcd must register all plugins before we can claim the feature is live.
     _, ubus_out, _ = ssh_run(
         ssh,
         'i=0; while [ "$i" -lt 15 ]; do '
-        'ubus list f50pro-uplink >/dev/null 2>&1 && ubus list f50pro-sim >/dev/null 2>&1 && break; '
+        'ubus list f50pro-uplink >/dev/null 2>&1 && ubus list f50pro-sim >/dev/null 2>&1 && ubus list f50pro-wifi >/dev/null 2>&1 && break; '
         'i=$((i+1)); sleep 1; done; '
-        'ubus list f50pro-uplink >/dev/null 2>&1 && ubus list f50pro-sim >/dev/null 2>&1 && echo UPLINK_UBUS_OK || echo UPLINK_UBUS_MISSING',
+        'ubus list f50pro-uplink >/dev/null 2>&1 && ubus list f50pro-sim >/dev/null 2>&1 && ubus list f50pro-wifi >/dev/null 2>&1 && echo UPLINK_UBUS_OK || echo UPLINK_UBUS_MISSING',
         check=False,
         timeout=40,
     )
     if "UPLINK_UBUS_OK" not in (ubus_out or ""):
-        raise RuntimeError("f50pro-uplink / f50pro-sim did not register with rpcd within 15s after install")
+        raise RuntimeError("f50pro-uplink / f50pro-sim / f50pro-wifi did not register with rpcd within 15s after install")
 
     statuses: dict[str, Any] = {}
     for obj in ("f50pro-uplink", "f50pro-sim"):

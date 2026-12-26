@@ -55,6 +55,8 @@ say "3/6 安装 rpcd 插件"
 run install -m 0755 "$SRC_DIR/f50pro-uplink.rpcd" /usr/libexec/rpcd/f50pro-uplink
 run install -m 0755 "$SRC_DIR/f50pro-sim.rpcd" /usr/libexec/rpcd/f50pro-sim
 
+run install -m 0755 "$SRC_DIR/f50pro-wifi.rpcd" /usr/libexec/rpcd/f50pro-wifi
+
 say "4/6 安装 init 与 ACL"
 run install -m 0755 "$SRC_DIR/f50pro-uplink.init" /etc/init.d/f50pro-uplink
 run install -m 0755 "$SRC_DIR/f50pro-cfgpull.init" /etc/init.d/f50pro-cfgpull

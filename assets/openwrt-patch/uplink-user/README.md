@@ -1,6 +1,6 @@
 # uplink-user — 受限用户的网络开关服务（`f50pro-uplink` + `f50pro-sim`）
 
-给**受限账号**（`user`，无 shell）使用的两个 ubus 服务，配合 `rpcd` ACL 白名单工作。
+给**受限账号**（`user`，无 shell）使用的 ubus 服务，配合 `rpcd` ACL 白名单工作。
 管理员侧（LuCI）不受影响，也不需要这些服务。
 
 | 文件 | 落点 | 作用 |
@@ -13,7 +13,8 @@
 | `f50pro-report.sh` | `/usr/libexec/f50pro-report.sh` | 上报运行状态（链路/当前出口/配置指纹/规则数），**不含凭据** |
 | `f50pro-report.init` | `/etc/init.d/f50pro-report` | 定时上报（默认 5 分钟） |
 | `f50pro-uplink.init` | `/etc/init.d/f50pro-uplink` | procd supervisor（每 3 s tick） |
-| `f50pro-sim.rpcd` | `/usr/libexec/rpcd/f50pro-sim` | rpcd 插件：`status/set_slot`（保守探测厂商方法） |
+| `f50pro-wifi.rpcd` | `/usr/libexec/rpcd/f50pro-wifi` | 本机热点名称与密码 |
+| `f50pro-sim.rpcd` | `/usr/libexec/rpcd/f50pro-sim` | rpcd 插件：`status/set_slot`（逻辑数据卡切换） |
 | `f50pro-user.acl.json` | `/usr/share/rpcd/acl.d/f50pro-user.json` | 用户 ACL 组（默认拒绝 + 逐方法白名单） |
 | `install.sh` | — | 幂等安装器（`--dry-run` 可预览） |
 
@@ -23,13 +24,15 @@
 
 | 方法 | 入参 | 返回 |
 |---|---|---|
-| `status` | `{}` | `{ok, enabled, state:"down"\|"connecting"\|"up"\|"error", mode, since, iface?, error?, exit}` |
+| `status` | `{}` | `{ok, enabled, feature_allowed, configured, state:"down"\|"connecting"\|"up"\|"error", mode, since, iface?, error?, exit_mode, exit}` |
 | `enable` | `{}` | `{ok, accepted:true, enabled:true}` |
 | `disable` | `{}` | `{ok, accepted:true, enabled:false}` |
-| `exits` | `{}` | `{ok, supported, current, exits}`（仅公开字段） |
-| `set_exit` | `{id}` | `{ok, accepted:true, current}` 或 `{ok:0, error}` |
+| `exits` | `{}` | `{ok, supported, exit_mode, current, exits}`（仅公开字段） |
+| `set_exit` | `{id}` 或 `{mode:"default"}` | `{ok, accepted:true, current}` 或 `{ok:0, error}` |
 | `reload` | `{}` | `{ok, reloaded:true}`（管理面） |
 | `diag` | `{}` | `{ok, ...}`（管理面，不含凭据） |
+
+`enabled` 为本机偏好，`feature_allowed` 表示许可，`configured` 表示专线地址已配置。未获许可时直连，禁止开启。`up` 仅表示分流入口已就绪，仍需检查错误。
 
 `error` 取值：`not_configured` / `missing_dependency:xl2tpd|ppp|strongswan` / 空。
 
@@ -37,10 +40,12 @@
 
 | 方法 | 入参 | 返回 |
 |---|---|---|
-| `status` | `{}` | `{ok, supported, current_slot, available_slots, online, reason?}` |
-| `set_slot` | `{slot:1\|2}` | `{ok, accepted}` / `{ok:0, error}` |
+| `status` | `{job_id?}` | `{ok, supported, current_slot, available_slots, online, reason?, job_state}` |
+| `set_slot` | `{slot:1\|2}` | `{ok, accepted, job_id}` / `{ok:0, error}` |
 
 `supported:false` 表示本机探测不到可用的厂商方法（界面应显示"不支持"并禁用操作）。
+
+`f50pro-wifi.status` 只返回本机热点名称。`f50pro-wifi.update` 接收 `expected_ssid`、`ssid` 和可选 `key`，校验原名称和唯一主热点后提交并重载。受限账号不授予 UCI。
 
 ### ACL 组（`f50pro-user`）
 
@@ -53,18 +58,16 @@
         "f50pro-repeater": ["status", "scan"],
         "f50pro-sim": ["status"],
         "f50pro-uplink": ["status", "exits"],
-        "uci": ["get"]
-      },
-      "uci": ["wireless"]
+        "f50pro-wifi": ["status"]
+      }
     },
     "write": {
       "ubus": {
         "f50pro-repeater": ["connect", "disconnect"],
         "f50pro-sim": ["set_slot"],
         "f50pro-uplink": ["enable", "disable", "set_exit"],
-        "uci": ["set", "commit"]
-      },
-      "uci": ["wireless"]
+        "f50pro-wifi": ["update"]
+      }
     }
   }
 }
@@ -101,7 +104,7 @@ UPLINK_IPSEC_PSK=
 ```
 
 用户开关单独存 `/etc/f50pro/uplink/enabled`（`1`/`0`），**不与配置混在一起**，
-避免配置更新覆盖用户选择。出口选择同样单独存 `/etc/f50pro/uplink/selected_exit`。
+避免配置更新覆盖用户选择。出口选择单独存 `selected_exit`。文件缺省时跟随配置，`@default` 表示用户明确使用专线默认出口，其余值为独立节点 ID（字母、数字、点、横线或下划线）。有效空列表使用专线并保留偏好，配置不可读或节点失效时禁止回落。`exit_mode` 分别为 `default`、`node`、`unavailable` 或 `invalid`。仅 `node` 上报节点 ID。切换失败后回读实际选择。最近一分钟内最后一条内核日志为所选出口拨号错误时，`status.error` 返回 `exit_dial_failed`，不返回日志。无告警不能证明节点可用。
 
 ### 配置拉取（cfgpull）
 
@@ -216,7 +219,7 @@ ubus call f50pro-uplink status                # 自检
 |---|---|
 | 状态机 / 路由 / kill-switch / rpcd 协议 / ACL | ✅ 已实现；`provision-openwrt` 自动安装并校验 rpcd 注册 |
 | L2TP 连接器（xl2tpd + ppp + 可选 strongswan） | 已在 OpenWrt 虚拟机验证 IKEv1 PSK 传输模式和 PPP 拨号。需要 swanctl、内核 IPsec 和 nftables XFRM 支持。协商失败时禁止明文拨号 |
-| SIM 槽位 | ⚠️ **保守探测**：厂商方法名未知时返回 `supported:false`，候选有歧义时拒绝调用写接口 |
+| SIM 槽位 | 通过 mu300dash 的 data_sim_get/set/status 切换逻辑数据卡，固件 0/1 对应 SIM 1/2。双卡未就绪时禁用。 |
 
 ### 为什么用 POSIX sh 而不是 ucode
 

@@ -4,7 +4,7 @@
 # 接口契约（方法/入参/返回）见同目录 README.md「接口」一节。
 #   status  → {ok, enabled, state, mode, since, iface, error, exit}
 #   exits   → {ok, supported, current, exits:[{id,label,region,available}]}
-#   set_exit→ {ok, accepted, current}  入参 {"id":"<exit id>"}
+#   set_exit→ {ok, accepted, current}  入参 {"id":"<exit id>"} 或 {"mode":"default"}
 #   enable  → {ok, accepted:true, enabled:true}
 #   disable → {ok, accepted:true, enabled:false}
 #   reload  → {ok, reloaded:true}          （管理面，不授予用户）
@@ -16,7 +16,7 @@ BIN=/usr/libexec/f50pro-uplink.sh
 action="${1:-}"
 case "$action" in
     list)
-        echo '{"status":{},"enable":{},"disable":{},"exits":{},"set_exit":{"id":"String"},"reload":{},"diag":{}}'
+        echo '{"status":{},"enable":{},"disable":{},"exits":{},"set_exit":{"id":"String","mode":"String"},"reload":{},"diag":{}}'
         ;;
     call)
         method="${2:-}"
