@@ -60,17 +60,13 @@
 **不授予**：`uci` 写 `network/dhcp/firewall`、任何 `openclash`/`strongswan`/`xl2tpd` 配置、
 `file`、`f50pro-uplink.reload|diag`、修改密码。默认拒绝，新增能力按方法逐个放开。
 
-## 状态机与 kill-switch
+## 状态机与 IPv4 分流
 
-```
-未开启          → 恢复 WAN 默认路由（直连）
-已开启 + 隧道up → 默认路由指向 ppp0
-已开启 + 未就绪 → default blackhole（断网，不回落直连）
-已开启 + 无配置 → state=error reason=not_configured（同样断网）
-```
-
-路由快照存 `/tmp/run/f50pro-uplink.wan`（切换前记录 WAN 的 `via`/`dev`），保证能恢复直连。
-**kill-switch 只在这一处实现**，别处不要再改默认路由。
+- 用户关闭或服务端禁用时移除策略，全部直连。主路由表始终由系统管理，保留 WAN 建链和管理通信。
+- 开启时，`br-lan` 转发流量由优先级 10502 查表 205 进入 `f50tun0`。普通流量经 WAN 直连。
+- `l2tp` 与 `exit` 都绑定 `UPLINK_TUNNEL_IFACE`，并以 `routing-mark: 3920` 由优先级 10501 查表 206。SOCKS5 连接也必须经 PPP。代理不支持 UDP ASSOCIATE 时对应请求失败。
+- 两张表均预置低优先级 unreachable 路由。PPP 断线后普通直连继续工作，专线请求失败。分流进程退出时暂停未分类 LAN 转发，防止漏到主表。
+- 部署需支持 `ip -4 rule`、保留上述表号、标记与优先级，安装器为默认接口 `f50tun0` 配置 `lan` → `f50tun` 单向转发。自定义 TUN 名时应同步修改防火墙设备名。`state=up` 表示分流就绪，同时检查 `error` 判断专线状态。
 
 ## 配置
 
@@ -79,7 +75,6 @@
 ```sh
 UPLINK_CONNECTOR=l2tp
 UPLINK_TUNNEL_IFACE=ppp0
-UPLINK_PROBE_IP=1.1.1.1
 UPLINK_L2TP_SERVER=
 UPLINK_L2TP_USER=
 UPLINK_L2TP_PASS=
@@ -136,11 +131,11 @@ rules:
   - RULE-SET,uplink-allow,<exit>     # ② 长尾补充：允许走专线
   - RULE-SET,uplink-allow-ipcidr,<exit>
   - GEOSITE,geolocation-!cn,<exit>   # ③ 基线：绝大多数海外站（无 GeoSite.dat 时跳过本行）
-  - GEOIP,!CN,<exit>,no-resolve      # ④ IP 兜底：游戏/App 直连 IP
-  - MATCH,wan                        # ⑤ 其余直连（国内）
+  - GEOIP,!CN,<exit>,no-resolve      # ④ 依赖地址库实际标签，指定网段请用 CIDR
+  - MATCH,wan                        # ⑤ 其余直连
 ```
 
-- `<exit>`：选了 socks5 出口是 `exit`，否则是 `l2tp`（见 `overseas_name`）。
+- `<exit>`：选了 socks5 出口是 `exit`，否则是 `l2tp`。非空池内选择失效时使用 `REJECT`，禁止自动改走裸 PPP。
 - `uplink-deny` / `uplink-allow` 是 **file 型 rule-provider**，由 cfgpull 从管理端资产写入；
   文件名由资产的 `role` 决定（`allow` → `uplink-allow.yaml`，`deny` → `uplink-deny.yaml`），
   **设备不靠资产名猜用途**；文件不存在则对应 provider 与规则都不输出（老设备行为不变）。

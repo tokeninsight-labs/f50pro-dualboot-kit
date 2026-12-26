@@ -1,7 +1,7 @@
 #!/bin/sh
 # f50pro-uplink-connector.sh — 隧道连接器（up|down|status）
 #
-# 只做"建链/拆链"，不碰路由（路由与 kill-switch 由 f50pro-uplink.sh 统一负责）。
+# 只做"建链/拆链"，不碰路由（分流与路由 由 f50pro-uplink.sh 统一负责）。
 # 输出约定（被 f50pro-uplink.sh 解析）：
 #   up      → up | started | missing_dependency:<x> | not_configured | error:<msg>
 #   down    → down
@@ -13,7 +13,6 @@
 # 配置（/etc/f50pro/uplink/config.env，0600）：
 #   UPLINK_CONNECTOR=l2tp
 #   UPLINK_TUNNEL_IFACE=ppp0
-#   UPLINK_PROBE_IP=1.1.1.1
 #   UPLINK_L2TP_SERVER=...
 #   UPLINK_L2TP_USER=...
 #   UPLINK_L2TP_PASS=...
@@ -63,6 +62,7 @@ do_up() {
 
     # --- PPP 参数（口令放 chap-secrets，权限 600） ---
     cat > /etc/ppp/options.f50pro <<EOF
+nodefaultroute
 ipcp-accept-local
 ipcp-accept-remote
 refuse-eap

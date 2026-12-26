@@ -4,8 +4,7 @@
 # 职责（唯一权威）：
 #   * 维护 enabled 开关（用户可切，持久化）
 #   * 驱动隧道连接（l2tp），维护状态机 down/connecting/up/error
-#   * 管理默认路由：up → 走隧道；enabled 但未 up → blackhole（断网）；disabled → 直连 WAN
-#   * 状态机是 kill-switch 的唯一实现点（掉线即断网）
+#   * LAN 进 TUN 分流，普通出站走 WAN，专线出站只允许指定 PPP 接口
 #
 # 约定：
 #   * 所有外部依赖都可通过环境变量替换，便于离线测试
@@ -16,7 +15,6 @@
 #   F50PRO_UPLINK_STATE_DIR  默认 /tmp/run
 #   F50PRO_UPLINK_CFG_DIR    默认 /etc/f50pro/uplink
 #   F50PRO_UPLINK_IP         默认 ip
-#   F50PRO_UPLINK_PING       默认 ping
 #   F50PRO_UPLINK_LOGGER     默认 logger
 #   F50PRO_UPLINK_CONNECTOR  默认 /usr/libexec/f50pro-uplink-connector.sh
 set -u
@@ -24,7 +22,6 @@ set -u
 STATE_DIR="${F50PRO_UPLINK_STATE_DIR:-/tmp/run}"
 CFG_DIR="${F50PRO_UPLINK_CFG_DIR:-/etc/f50pro/uplink}"
 IP="${F50PRO_UPLINK_IP:-ip}"
-PING="${F50PRO_UPLINK_PING:-ping}"
 LOGGER="${F50PRO_UPLINK_LOGGER:-logger}"
 CONNECTOR="${F50PRO_UPLINK_CONNECTOR:-/usr/libexec/f50pro-uplink-connector.sh}"
 MIHOMO_BIN_OVERRIDE="${F50PRO_UPLINK_MIHOMO_BIN:-}"
@@ -157,69 +154,63 @@ state_write() {   # state [error]
 state_get() { sed -n "s/^$1=//p" "$STATE_FILE" 2>/dev/null | head -1; }
 
 # ---------- 路由 ----------
-# WAN 默认路由快照（切换前必须记录，否则无法恢复直连）
-wan_snapshot() {
-    [ -r "$WAN_SAVED" ] && return 0
-    _line="$("$IP" -4 route show default 2>/dev/null | grep -v blackhole | head -1)"
-    [ -n "$_line" ] || return 1
-    _via="$(printf '%s' "$_line" | sed -n 's/.* via \([^ ]*\).*/\1/p')"
-    _dev="$(printf '%s' "$_line" | sed -n 's/.* dev \([^ ]*\).*/\1/p')"
-    [ -n "$_dev" ] || return 1
-    mkdir -p "$STATE_DIR" 2>/dev/null || true
-    printf 'WAN_VIA=%s\nWAN_DEV=%s\n' "$_via" "$_dev" > "$WAN_SAVED" 2>/dev/null || true
+# 主表归 netifd。升级时仅恢复旧版本接管的默认路由。
+restore_legacy_wan() {
+    [ -s "$WAN_SAVED" ] || return 0
+    local dev via
+    dev="$(sed -n 's/^WAN_DEV=//p' "$WAN_SAVED")"
+    via="$(sed -n 's/^WAN_VIA=//p' "$WAN_SAVED")"
+    if "$IP" -4 route show default | awk -v tun="$(tun_iface)" '
+        $1=="default" && $2=="dev" && $3==tun {found=1} END {exit !found}'; then
+        case "$dev" in ''|ppp*|"$(tun_iface)") return 1 ;; esac
+        if [ -n "$via" ]; then
+            "$IP" -4 route replace default via "$via" dev "$dev" || return 1
+        else
+            "$IP" -4 route replace default dev "$dev" || return 1
+        fi
+    fi
+    rm -f "$WAN_SAVED"
 }
 
-route_clear_probe() {
-    _probe="$(cfg UPLINK_PROBE_IP 1.1.1.1)"
-    "$IP" route del "$_probe/32" 2>/dev/null || true
+# 接口消失时内核会删除对应路由。保留低优先级不可达路由，防止查找继续落入主表。
+policy_guard() {
+    local pref="$1" table="$2" selector="$3" value="$4" rules="$5" rule
+    rule="$(printf '%s\n' "$rules" | awk -v p="$pref:" '$1==p {$1=$1; print}')"
+    case "$rule" in
+        ''|"$pref: from all $selector $value lookup $table") ;;
+        *) return 1 ;;
+    esac
+    "$IP" -4 route replace unreachable default table "$table" metric 32767 || return 1
+    [ -n "$rule" ] || "$IP" -4 rule add pref "$pref" "$selector" "$value" lookup "$table"
+}
+
+route_guards() {
+    local rules
+    rules="$("$IP" -4 rule show)" || return 1
+    policy_guard 10502 205 iif br-lan "$rules" && policy_guard 10501 206 fwmark 0xf50 "$rules"
 }
 
 route_direct() {
-    wan_snapshot
-    _via="$(sed -n 's/^WAN_VIA=//p' "$WAN_SAVED" 2>/dev/null | head -1)"
-    _dev="$(sed -n 's/^WAN_DEV=//p' "$WAN_SAVED" 2>/dev/null | head -1)"
-    [ -n "$_dev" ] || return 0
-    if [ -n "$_via" ]; then
-        "$IP" route replace default via "$_via" dev "$_dev" 2>/dev/null || true
-    else
-        "$IP" route replace default dev "$_dev" 2>/dev/null || true
+    if "$IP" -4 rule del pref 10502 iif br-lan lookup 205 2>/dev/null; then
+        "$IP" -4 route del default dev "$(tun_iface)" table 205 metric 10 2>/dev/null || true
+        "$IP" -4 route del unreachable default table 205 metric 32767 2>/dev/null || true
+    fi
+    if "$IP" -4 rule del pref 10501 fwmark 0xf50 lookup 206 2>/dev/null; then
+        "$IP" -4 route del default dev "$(ppp_iface)" table 206 metric 10 2>/dev/null || true
+        "$IP" -4 route del unreachable default table 206 metric 32767 2>/dev/null || true
     fi
 }
 
-route_tunnel() {
-    _if="$1"
-    "$IP" route replace default dev "$_if" 2>/dev/null || true
-}
+ppp_iface() { cfg UPLINK_TUNNEL_IFACE ppp0; }
 
-# kill-switch：enabled 但隧道未就绪 → 默认路由指向 blackhole（用户断网，符合 D3）
-route_block() {
-    "$IP" route replace default blackhole 2>/dev/null || true
-}
-
-# ---------- 隧道 ----------
 tunnel_iface() {
-    _want="$(cfg UPLINK_TUNNEL_IFACE ppp0)"
-    if "$IP" -4 addr show "$_want" 2>/dev/null | grep -q 'inet '; then
-        printf '%s' "$_want"; return 0
-    fi
-    # 兼容其它 ppp 接口
-    for _i in $("$IP" -o link show 2>/dev/null | sed -n 's/^[0-9]*: \(ppp[0-9]*\).*/\1/p'); do
-        if "$IP" -4 addr show "$_i" 2>/dev/null | grep -q 'inet '; then printf '%s' "$_i"; return 0; fi
-    done
-    return 1
+    local dev
+    dev="$(ppp_iface)"
+    "$IP" -4 addr show "$dev" 2>/dev/null | grep -q 'inet ' || return 1
+    printf '%s' "$dev"
 }
 
-tunnel_healthy() {
-    _if="$1"
-    _probe="$(cfg UPLINK_PROBE_IP 1.1.1.1)"
-    # kill-switch 会把 default 指向 blackhole；探针若走正常路由就永远探不通（会自己把自己黑洞掉）。
-    # 给探针 IP 钉一条固定走隧道的 /32 主机路由，保证健康检查独立于默认路由状态。
-    "$IP" route replace "$_probe/32" dev "$_if" 2>/dev/null || true
-    "$PING" -c 1 -W 2 -I "$_if" "$_probe" >/dev/null 2>&1
-}
-
-# ---------- 数据面：mihomo（socks5 出站 + TUN）----------
-# 只做"LAN → TUN → socks5 → 真实网络"这一段；外层 L2TP 由 connector 负责（可叠加）。
+# ---------- 数据面：mihomo 规则分流 ----------
 mihomo_bin() {
     _b="$(cfg UPLINK_MIHOMO_BIN "")"
     [ -n "$_b" ] && { printf '%s' "$_b"; return 0; }
@@ -240,14 +231,9 @@ mihomo_running() {
 
 yaml_quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/''/g")"; }
 
-# WAN 设备名（用于国内直连的接口绑定）：优先取默认路由，其次 wwan/sta/eth
 wan_iface() {
-    wan_snapshot 2>/dev/null || true
-    _d="$(sed -n 's/^WAN_DEV=//p' "$WAN_SAVED" 2>/dev/null | head -1)"
-    if [ -n "$_d" ]; then printf '%s' "$_d"; return 0; fi
-    _d="$("$IP" -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
-    case "$_d" in ""|"$(tun_iface)"|ppp*) return 1 ;; esac
-    printf '%s' "$_d"
+    "$IP" -4 route show default 2>/dev/null | awk -v tun="$(tun_iface)" '
+        $1=="default" {for(i=1;i<=NF;i++) if($i=="dev" && $(i+1)!=tun && $(i+1)!~/^ppp/) {print $(i+1); exit}}'
 }
 
 # geodata（GeoSite.dat / Country.mmdb）必须躺在 mihomo 的 -d 目录里；
@@ -264,14 +250,20 @@ geodata_ready() {
     [ -e "$_g1" ] && [ -e "$_g2" ]
 }
 
-overseas_name() {   # 海外流量的出站名：有 socks5 出口就 exit，否则直接用 l2tp 接口
-    if has_exit_selection; then printf 'exit'; else printf 'l2tp'; fi
-}
-
-write_mihomo_config() {   # 白名单分流配置（mode: rule，默认直连）
+write_mihomo_config() {
     _tun="$(tun_iface)"
-    _wan="$(wan_iface 2>/dev/null || true)"
-    _ov="$(overseas_name)"
+    _wan="$(wan_iface)"
+    _ppp="$(ppp_iface)"
+    _ov=l2tp
+    _id="$(selected_id)"
+    if [ -n "$_id" ]; then
+        if [ -n "$(exit_field "$_id" host)" ]; then
+            _ov=exit
+        elif [ "$(jsonfilter -i "$EXITS_FILE" -e '@.exits' 2>/dev/null | tr -d '[:space:]')" != '[]' ]; then
+            # 只有明确下发空池才撤销旧选择，文件丢失或选中节点失效时拒绝降级。
+            _ov=REJECT
+        fi
+    fi
     _dom_dns="$(cfg UPLINK_DNS_DOMESTIC '223.5.5.5,119.29.29.29')"
     _over_dns="$(cfg UPLINK_DNS_OVERSEAS 'https://1.1.1.1/dns-query')"
     mkdir -p "$MIHOMO_DIR" 2>/dev/null || return 1
@@ -293,15 +285,15 @@ write_mihomo_config() {   # 白名单分流配置（mode: rule，默认直连）
         } || {
             printf '  - name: wan\n    type: direct\n'
         }
-        printf '  - name: l2tp\n    type: direct\n    interface-name: %s\n' "$(yaml_quote "$(cfg UPLINK_L2TP_IFACE ppp0)")"
-        if has_exit_selection; then
-            _id="$(selected_id)"
+        printf '  - name: l2tp\n    type: direct\n    interface-name: %s\n    routing-mark: 3920\n' "$(yaml_quote "$_ppp")"
+        if [ "$_ov" = exit ]; then
             printf '  - name: exit\n    type: socks5\n    server: %s\n    port: %s\n' \
                 "$(yaml_quote "$(exit_field "$_id" host)")" "$(exit_field "$_id" port)"
             _u="$(exit_field "$_id" user)"; _pw="$(exit_field "$_id" pass)"
             [ -n "$_u" ]  && printf '    username: %s\n' "$(yaml_quote "$_u")"
             [ -n "$_pw" ] && printf '    password: %s\n' "$(yaml_quote "$_pw")"
-            printf '    udp: false\n'
+            # 不声明 UDP 时内核会跳过命中规则，继续匹配 MATCH,wan。
+            printf '    udp: true\n    interface-name: %s\n    routing-mark: 3920\n' "$(yaml_quote "$_ppp")"
         fi
         printf 'dns:\n'
         printf '  enable: true\n'
@@ -360,7 +352,14 @@ write_mihomo_config() {   # 白名单分流配置（mode: rule，默认直连）
     return 0
 }
 
-ensure_mihomo() {   # 配置没变就复用，变了才重启
+ensure_mihomo() {
+    _start_error=missing_dependency:mihomo
+    start_mihomo && mihomo_running && tun_ready || return 1
+    _start_error=policy_route_failed
+    "$IP" -4 route replace default dev "$(tun_iface)" table 205 metric 10
+}
+
+start_mihomo() {   # 配置没变就复用，变了才重启
     mihomo_bin >/dev/null 2>&1 || return 1
     _new="$MIHOMO_DIR/.config.new"
     cp -f "$MIHOMO_CFG" "$_new" 2>/dev/null || true
@@ -376,8 +375,12 @@ ensure_mihomo() {   # 配置没变就复用，变了才重启
     # DNS 缓存（cache.db）里可能残留切换前的（甚至被污染的）解析结果，重启时一并清掉
     rm -f "$MIHOMO_DIR/cache.db" 2>/dev/null || true
     mkdir -p "$STATE_DIR" 2>/dev/null || true
-    ( cd "$MIHOMO_DIR" && "$(mihomo_bin)" -d "$MIHOMO_DIR" -f "$MIHOMO_CFG" >"$MIHOMO_LOG" 2>&1 & echo $! ) \
-        > "$MIHOMO_PID" 2>/dev/null || return 1
+    # 仅后台运行内核，避免 $! 指向执行 cd && ... 的中间 shell。
+    (
+        cd "$MIHOMO_DIR" || exit 1
+        "$(mihomo_bin)" -d "$MIHOMO_DIR" -f "$MIHOMO_CFG" >"$MIHOMO_LOG" 2>&1 &
+        echo $!
+    ) > "$MIHOMO_PID" 2>/dev/null || return 1
     printf '%s\n' "$_have" > "$MIHOMO_DIR/.running.sha256" 2>/dev/null || true
     rm -f "$_new" 2>/dev/null || true
     _i=0
@@ -476,92 +479,62 @@ connector() {   # up|down|status
 }
 
 # ---------- 状态机 ----------
-has_exit_selection() {
-    exits_present || return 1
-    _sid="$(selected_id)"
-    [ -n "$_sid" ] || return 1
-    [ -n "$(exit_field "$_sid" host)" ]
-}
-
-# socks5 服务器必须走 WAN 主机路由，否则默认路由指向 TUN 后会自己回环
-pin_socks5_host_route() {
-    _sid="$(selected_id)"
-    _host="$(exit_field "$_sid" host)"
-    [ -n "$_host" ] || return 1
-    wan_snapshot || return 1
-    _via="$(sed -n 's/^WAN_VIA=//p' "$WAN_SAVED" 2>/dev/null | head -1)"
-    _dev="$(sed -n 's/^WAN_DEV=//p' "$WAN_SAVED" 2>/dev/null | head -1)"
-    [ -n "$_dev" ] || return 1
-    if [ -n "$_via" ]; then
-        "$IP" route replace "$_host/32" via "$_via" dev "$_dev" 2>/dev/null || true
-    else
-        "$IP" route replace "$_host/32" dev "$_dev" 2>/dev/null || true
-    fi
-    return 0
-}
-
-# 数据面：mihomo（LAN → TUN，按规则分流）
 tick() {
-    if ! enabled || ! feature_allowed; then
-        state_write down ""
+    local active=0
+    if enabled && feature_allowed; then
+        active=1
+        if ! route_guards; then
+            state_write error policy_route_failed
+            return 1
+        fi
+    fi
+    if ! restore_legacy_wan; then
+        state_write error wan_restore_failed
+        return 1
+    fi
+    if [ "$active" = 0 ]; then
         mihomo_stop
         dnsmasq_off
-        route_clear_probe
         route_direct
         [ -x "$CONNECTOR" ] && "$CONNECTOR" down >/dev/null 2>&1 || true
+        state_write down ""
         return 0
     fi
 
-    # 与 OpenClash 等其它 mihomo 实例互斥（同抢 TUN/默认路由，一起跑会时通时断）
     if other_mihomo_running; then
         mihomo_stop
         dnsmasq_off
-        route_direct
         state_write error "conflict:openclash"
         return 0
     fi
 
-    # 1) 配了 L2TP 就先建链（它既是 socks5 的承载路径，也可单独作为出口）
-    _l2tp_err=""
+    # 首次拨号也可能阻塞。先让普通流量可以直连，断线重拨时保持 TUN。
+    if ! ensure_mihomo; then
+        mihomo_stop
+        dnsmasq_off
+        state_write error "$_start_error"
+        return 1
+    fi
+    dnsmasq_on
+    _err=""
     if [ -n "$(cfg UPLINK_L2TP_SERVER '')" ]; then
         _res="$(connector up 2>/dev/null)"
         case "$_res" in
             up|started|ok) : ;;
-            missing_*|error:*) _l2tp_err="$_res" ;;
+            missing_*|not_configured) _err="$_res" ;;
+            *) _err=l2tp_failed ;;
         esac
+    else
+        _err=not_configured
     fi
-
-    # 2) socks5 服务器必须走 WAN 或 ppp0 主机路由，否则默认路由进 TUN 后自己回环
-    pin_socks5_host_route || true
-
-    # 3) 数据面：配置变了才重启
-    if ! ensure_mihomo; then
-        mihomo_stop
-        dnsmasq_off
-        route_clear_probe
-        route_direct
-        state_write error "missing_dependency:mihomo"
-        return 0
+    if [ -z "$_err" ] && _dev="$(tunnel_iface)"; then
+        "$IP" -4 route replace default dev "$_dev" table 206 metric 10 || _err=policy_route_failed
+    else
+        "$IP" -4 route del default dev "$(ppp_iface)" table 206 metric 10 2>/dev/null || true
+        [ -n "$_err" ] || _err=l2tp_down
     fi
-
-    # 4) 默认路由常驻 TUN：国内命中 MATCH,DIRECT 直连，海外命中规则走出口
-    _tun="$(tun_iface)"
-    if mihomo_running && tun_ready; then
-        dnsmasq_on
-        route_tunnel "$_tun"
-        if [ -n "$_l2tp_err" ]; then
-            state_write up "$_l2tp_err"      # 国内仍可用，海外不可用
-        elif [ -n "$(cfg UPLINK_L2TP_SERVER '')" ] && ! tunnel_iface >/dev/null 2>&1; then
-            state_write up "l2tp_down"
-        else
-            state_write up ""
-        fi
-        return 0
-    fi
-
-    dnsmasq_off
-    route_direct
-    state_write connecting ""
+    [ "$_ov" != REJECT ] || _err=invalid_exit
+    state_write up "$_err"
 }
 
 supervise() {
@@ -600,15 +573,10 @@ case "${1:-}" in
     disable)
         mkdir -p "$CFG_DIR" 2>/dev/null || true
         printf '0\n' > "$ENABLED_FILE" 2>/dev/null
-        mihomo_stop
-        dnsmasq_off
-        route_clear_probe
-        [ -x "$CONNECTOR" ] && "$CONNECTOR" down >/dev/null 2>&1 || true
-        state_write down ""
-        route_direct
+        tick
         printf '{"ok":1,"accepted":true,"enabled":false}\n' ;;
     reload)
-        tick
+        tick || { printf '{"ok":0,"reloaded":false}\n'; exit 1; }
         printf '{"ok":1,"reloaded":true}\n' ;;
     reload-assets)
         # 资产更新后调用：热重载 provider，必要时重启（geodata 变更）
@@ -642,10 +610,7 @@ case "${1:-}" in
         mkdir -p "$CFG_DIR" 2>/dev/null || true
         printf '%s\n' "$_want" > "$SELECTED_FILE" 2>/dev/null
         # 已开启时立刻按新出口重建链路（换配置 + 重启 mihomo）
-        if enabled; then
-            mihomo_stop
-            tick
-        fi
+        if enabled; then tick; fi
         printf '{"ok":1,"accepted":true,"current":%s}\n' "$(emit_exit_obj)" ;;
     diag)
         printf '{"ok":1,"enabled":%s,"state":"%s","error":"%s","tunnel_iface":"%s","connector":"%s","config_present":%s,"mihomo_running":%s,"mihomo_cfg":%s}\n' \

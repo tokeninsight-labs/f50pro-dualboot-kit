@@ -141,7 +141,6 @@ render_payload() {   # render_payload <payload.json>
     {
         echo "UPLINK_CONNECTOR=l2tp"
         echo "UPLINK_TUNNEL_IFACE=ppp0"
-        echo "UPLINK_PROBE_IP=1.1.1.1"
         printf 'UPLINK_L2TP_SERVER=%s\n' "$(sh_quote "$_server")"
         printf 'UPLINK_L2TP_USER=%s\n' "$(sh_quote "$_user")"
         printf 'UPLINK_L2TP_PASS=%s\n' "$(sh_quote "$_pass")"

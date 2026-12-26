@@ -1,5 +1,5 @@
 #!/bin/sh /etc/rc.common
-# 海外网络链路 supervisor：每 3 秒 tick 一次状态机（路由与 kill-switch 由脚本统一处理）
+# 海外网络链路 supervisor：每 3 秒 tick 一次状态机（分流与路由 由脚本统一处理）
 START=97
 STOP=10
 USE_PROCD=1

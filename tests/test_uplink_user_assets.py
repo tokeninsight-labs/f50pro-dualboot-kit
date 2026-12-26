@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -108,7 +109,7 @@ def test_sim_rpcd_exposes_contract_methods() -> None:
 
 # ---------------------------------------------------------------- 4) 状态机
 @pytest.fixture()
-def sandbox(tmp_path: Path) -> dict[str, Path]:
+def sandbox(tmp_path: Path) -> Iterator[dict[str, Path]]:
     """造一套假命令（ip/ping/logger/ubus），用真实脚本跑状态机。"""
     bindir = tmp_path / "bin"
     state = tmp_path / "state"
@@ -128,6 +129,8 @@ def sandbox(tmp_path: Path) -> dict[str, Path]:
         "def emit(v):\n"
         "    if v is None: return\n"
         "    print('true' if v is True else ('false' if v is False else v))\n"
+        "if path == '@.exits':\n"
+        "    print(json.dumps(doc['exits'])); sys.exit(0)\n"
         "if path == '@.selected':\n"
         "    emit(doc.get('selected')); sys.exit(0)\n"
         "if path == '@.id':\n"
@@ -148,6 +151,9 @@ def sandbox(tmp_path: Path) -> dict[str, Path]:
         "#!/bin/sh\n"
         'echo "ip $*" >> "$IPLOG"\n'
         'case "$*" in\n'
+        '  "-4 rule show") cat "$IPLOG.rules" 2>/dev/null ;;\n'
+        '  "-4 rule add pref "*) echo "$5: from all $6 $7 lookup $9" >> "$IPLOG.rules" ;;\n'
+        '  "-4 addr show ppp7") [ -f "$IPLOG.up" ] && echo "inet 10.1.0.1/32" || exit 1 ;;\n'
         '  "-4 route show default") printf "default via 10.0.0.1 dev wwan0 proto dhcp\\n" ;;\n'
         '  "-4 addr show ppp0") [ -n "${STUB_TUNNEL_UP:-}" ] && printf "3: ppp0    inet 10.9.9.2/32 scope global ppp0\\n" || exit 1 ;;\n'
         '  *"-4 addr show "*) exit 1 ;;\n'
@@ -161,7 +167,13 @@ def sandbox(tmp_path: Path) -> dict[str, Path]:
     )
     for f in bindir.iterdir():
         f.chmod(0o755)
-    return {"bin": bindir, "state": state, "cfg": cfg, "tmp": tmp_path}
+    yield {"bin": bindir, "state": state, "cfg": cfg, "tmp": tmp_path}
+    pid = state / "f50pro-uplink-mihomo.pid"
+    if pid.exists():
+        try:
+            os.kill(int(pid.read_text()), 15)
+        except ProcessLookupError:
+            pass
 
 
 def _run_uplink(sandbox: dict[str, Path], args: list[str], *,
@@ -188,8 +200,8 @@ def test_state_disabled_restores_direct_route(sandbox: dict[str, Path]) -> None:
     state = _run_uplink(sandbox, ["status"])
     assert state["enabled"] == 0 and state["state"] == "down"
     log = (sandbox["tmp"] / "ip.log").read_text()
-    # 直连：恢复 default via WAN
-    assert "route replace default via 10.0.0.1 dev wwan0" in log
+    assert "rule del pref 10502 iif br-lan lookup 205" in log
+    assert "route replace default" not in log
 
 
 def test_enabled_without_any_exit_still_serves_domestic(sandbox: dict[str, Path]) -> None:
@@ -202,7 +214,7 @@ def test_enabled_without_any_exit_still_serves_domestic(sandbox: dict[str, Path]
     state = _run_dataplane(sandbox, ["status"])
     assert state["enabled"] == 1 and state["state"] == "up"
     log = (sandbox["tmp"] / "ip.log").read_text()
-    assert "route replace default dev f50tun0" in log
+    assert "route replace default dev f50tun0 table 205 metric 10" in log
     assert "blackhole" not in log, "不应再使用整机 blackhole"
 
 
@@ -219,7 +231,7 @@ def test_tunnel_up_routes_through_tun_for_split(sandbox: dict[str, Path]) -> Non
     # 沙箱里没有真实连接器 → error 会带 missing_connector（表示海外不可用）；关键是国内路径仍在
     assert state["error"] in ("", "missing_connector")
     log = (sandbox["tmp"] / "ip.log").read_text()
-    assert "route replace default dev f50tun0" in log
+    assert "route replace default dev f50tun0 table 205 metric 10" in log
 
 
 def test_deny_rule_precedes_oversea_rule(sandbox: dict[str, Path]) -> None:
@@ -321,6 +333,10 @@ def test_installer_is_dry_run_safe() -> None:
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     assert "[dry]" in r.stdout
+    assert "firewall.f50tun.device=f50tun0" in r.stdout
+    assert "firewall.f50lan_tun.src=lan" in r.stdout
+    assert "firewall.f50lan_tun.dest=f50tun" in r.stdout
+    assert "firewall.f50tun.forward=REJECT" in r.stdout
     # dry-run 不得真的写文件
     assert "/etc/f50pro" not in "".join(
         p for p in r.stdout.splitlines() if not p.strip().startswith("[dry]") and not p.strip().startswith("==>")
@@ -406,6 +422,7 @@ def _add_mihomo_stub(sandbox: dict[str, Path]) -> Path:
     stub.write_text(
         "#!/bin/sh\n"
         'echo "$*" >> "$MIHOMOLOG"\n'
+        'echo "$$" > "$MIHOMOLOG.pid"\n'
         'cfg=$(printf "%s\\n" "$*" | sed -n "s/.*-f //p")\n'
         'cp "$cfg" "$MIHOMOLOG.cfg" 2>/dev/null || true\n'
         'trap \'rm -f "$FAKE_TUN_FILE"; exit 0\' TERM INT\n'
@@ -459,7 +476,7 @@ def test_mihomo_config_generated_from_selected_exit(sandbox: dict[str, Path]) ->
     assert "port: 1080" in cfg
     assert "username: 'u2'" in cfg and "password: 'p2'" in cfg
     assert "device: 'f50tun0'" in cfg
-    assert "auto-route: false" in cfg            # 路由由 kill-switch 独占
+    assert "auto-route: false" in cfg            # 路由由状态机管理
     assert oct((sandbox["cfg"] / "mihomo" / "config.yaml").stat().st_mode)[-3:] == "600"
 
 
@@ -472,8 +489,9 @@ def test_enabled_with_exit_starts_mihomo_and_routes_into_tun(sandbox: dict[str, 
     st = _run_dataplane(sandbox, ["status"])
     assert st["state"] == "up" and st["iface"] == "f50tun0"
     log = (sandbox["tmp"] / "ip.log").read_text()
-    assert "route replace default dev f50tun0" in log
+    assert "route replace default dev f50tun0 table 205 metric 10" in log
     assert "-d " in (sandbox["tmp"] / "mihomo.log").read_text()
+    assert (sandbox["state"] / "f50pro-uplink-mihomo.pid").read_text() == (sandbox["tmp"] / "mihomo.log.pid").read_text()
 
 
 def test_switch_exit_restarts_mihomo_with_new_config(sandbox: dict[str, Path]) -> None:
@@ -498,7 +516,9 @@ def test_disable_stops_mihomo_and_restores_direct(sandbox: dict[str, Path]) -> N
     st = _run_dataplane(sandbox, ["status"])
     assert st["enabled"] == 0 and st["state"] == "down"
     log = (sandbox["tmp"] / "ip.log").read_text()
-    assert "via 10.0.0.1" in log.split("dev f50tun0")[-1]
+    assert "rule del pref 10501 fwmark 0xf50 lookup 206" in log
+    assert "rule del pref 10502 iif br-lan lookup 205" in log
+    assert "route replace default via" not in log
 
 
 def test_without_exit_selection_falls_back_to_connector_path(sandbox: dict[str, Path]) -> None:
@@ -509,11 +529,11 @@ def test_without_exit_selection_falls_back_to_connector_path(sandbox: dict[str, 
     _run_dataplane(sandbox, ["reload"])
     st = _run_dataplane(sandbox, ["status"])
     assert st["state"] == "up", "分流后即使没有出口，国内也应可用"
-    assert (sandbox["cfg"] / "mihomo" / "config.yaml").exists(), "应生成分流配置（MATCH,l2tp）"
+    assert (sandbox["cfg"] / "mihomo" / "config.yaml").exists(), "应生成分流配置（MATCH,wan）"
 
 
 def test_conflicting_mihomo_instance_blocks_and_reports(sandbox: dict[str, Path]) -> None:
-    """设备上还有 OpenClash 的 mihomo 时，不得抢 TUN —— 直接断网并报 conflict:openclash。"""
+    """设备上还有 OpenClash 的 mihomo 时，不得抢 TUN —— 保留 LAN 保护并报 conflict:openclash。"""
     _add_mihomo_stub(sandbox)
     _write_exits(sandbox)
     (sandbox["cfg"] / "enabled").write_text("1\n")
@@ -537,7 +557,8 @@ def test_conflicting_mihomo_instance_blocks_and_reports(sandbox: dict[str, Path]
                                    text=True, env=env).stdout)
     assert st["state"] == "error" and st["error"] == "conflict:openclash"
     log = (sandbox["tmp"] / "ip.log").read_text()
-    assert "route replace default via 10.0.0.1 dev wwan0" in log, "冲突时应恢复直连（不是 blackhole）"
+    assert "route replace unreachable default table 205" in log
+    assert "rule del" not in log and "route replace default via" not in log
     assert "blackhole" not in log
     assert not (sandbox["cfg"] / "mihomo" / "config.yaml").exists(), "冲突时不得启动自己的数据面"
 
@@ -985,6 +1006,75 @@ def _render_config_for_test(sandbox: dict[str, Path], *, exits: dict | None = EX
     (sandbox["cfg"] / "enabled").write_text("1\n")
     _run_dataplane(sandbox, ["reload"])
     return (sandbox["cfg"] / "mihomo" / "config.yaml").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("proxy", [True, False])
+def test_ppp_failure_and_recovery_leave_direct_path_intact(sandbox, proxy):
+    _add_mihomo_stub(sandbox)
+    _write_exits(sandbox, EXITS_DOC if proxy else None)
+    connector = sandbox["tmp"] / "no-connector"
+    connector.write_text("#!/bin/sh\necho started\n")
+    connector.chmod(0o755)
+    (sandbox["cfg"] / "config.env").write_text("UPLINK_L2TP_SERVER=vpn.example\nUPLINK_TUNNEL_IFACE=ppp7\n")
+    up = sandbox["tmp"] / "ip.log.up"
+    up.touch()
+    _run_dataplane(sandbox, ["enable"])
+    assert _run_dataplane(sandbox, ["status"])["error"] == ""
+    cfg = (sandbox["cfg"] / "mihomo/config.yaml").read_text()
+    assert cfg.count("interface-name: 'ppp7'\n    routing-mark: 3920") == (2 if proxy else 1)
+    assert "interface-name: 'wwan0'" in cfg and "MATCH,wan" in cfg
+    assert ("udp: true" in cfg) == proxy
+    up.unlink()
+    _run_dataplane(sandbox, ["reload"])
+    assert _run_dataplane(sandbox, ["status"])["error"] == "l2tp_down"
+    up.touch()
+    _run_dataplane(sandbox, ["reload"])
+    assert _run_dataplane(sandbox, ["status"])["error"] == ""
+    log = (sandbox["tmp"] / "ip.log").read_text()
+    assert log.count("rule add pref 10502 iif br-lan lookup 205") == 1
+    assert log.count("rule add pref 10501 fwmark 0xf50 lookup 206") == 1
+    assert "route replace unreachable default table 206" in log
+    assert log.count("route replace default dev ppp7 table 206 metric 10") == 2
+    assert "route del default dev ppp7 table 206 metric 10" in log
+    assert "rule del" not in log and " via " not in log and "/32" not in log
+    assert (sandbox["tmp"] / "mihomo.log").read_text().count("-d ") == 1
+    (sandbox["cfg"] / "config.env").write_text("UPLINK_FEATURE_ALLOWED=0\n")
+    _run_dataplane(sandbox, ["reload"])
+    assert "rule del pref 10502 iif br-lan lookup 205" in (sandbox["tmp"] / "ip.log").read_text()
+
+
+@pytest.mark.parametrize("exits", [EXITS_DOC, None])
+def test_invalid_exit_cannot_silently_use_bare_ppp(sandbox, exits):
+    (sandbox["cfg"] / "selected_exit").write_text("removed\n")
+    cfg = _render_config_for_test(sandbox, exits=exits, provider=True, geodata=True)
+    assert "RULE-SET,uplink-allow,REJECT" in cfg and "GEOSITE,geolocation-!cn,REJECT" in cfg
+    assert "MATCH,wan" in cfg and "dns-query#REJECT" in cfg
+    assert _run_dataplane(sandbox, ["status"])["error"] == "invalid_exit"
+
+
+def test_explicit_empty_pool_allows_ppp_and_preserves_selection(sandbox):
+    selection = sandbox["cfg"] / "selected_exit"
+    selection.write_text("removed\n")
+    cfg = _render_config_for_test(sandbox, exits={"exits": []}, provider=True)
+    assert "RULE-SET,uplink-allow,l2tp" in cfg and selection.read_text() == "removed\n"
+
+
+def test_policy_priority_conflict_does_not_replace_foreign_rule(sandbox):
+    (sandbox["tmp"] / "ip.log.rules").write_text("10502: from all lookup 77\n")
+    _run_uplink(sandbox, ["enable"])
+    assert (sandbox["tmp"] / "ip.log").read_text().strip() == "ip -4 rule show"
+    assert _run_uplink(sandbox, ["status"])["error"] == "policy_route_failed"
+
+
+def test_legacy_wan_restored_only_once_after_lan_guard(sandbox):
+    ip = sandbox["bin"] / "ip"
+    ip.write_text(ip.read_text().replace("default via 10.0.0.1 dev wwan0 proto dhcp", "default dev f50tun0"))
+    snapshot = sandbox["state"] / "f50pro-uplink.wan"
+    snapshot.write_text("WAN_DEV=wwan0\nWAN_VIA=10.0.0.1\n")
+    _render_config_for_test(sandbox)
+    assert not snapshot.exists()
+    log = (sandbox["tmp"] / "ip.log").read_text()
+    assert log.index("rule add pref 10502") < log.index("route replace default via 10.0.0.1 dev wwan0")
 
 
 def test_split_config_is_whitelist_mode_with_direct_default(sandbox: dict[str, Path]) -> None:
