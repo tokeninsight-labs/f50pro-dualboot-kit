@@ -7,7 +7,7 @@
 #   down    → down
 #   status  → 隧道接口名，或空
 #
-# ⚠️ 状态：**未实测**（等待 L2TP 服务端参数）。逻辑按 OpenWrt 标准做法实现：
+# OpenWrt 连接方式：
 #    xl2tpd(LAC) + ppp(chap-secrets) [ + strongswan(PSK transport) ]
 #
 # 配置（/etc/f50pro/uplink/config.env，0600）：
@@ -42,6 +42,20 @@ have() { command -v "$1" >/dev/null 2>&1; }
 tunnel_up() {
     _want="$(cfg UPLINK_TUNNEL_IFACE ppp0)"
     "$IP" -4 addr show "$_want" 2>/dev/null | grep -q 'inet '
+}
+
+connect_lac() {
+    # procd 异步启动 xl2tpd，restart 返回时控制管道可能还不存在。
+    _ctl="${F50PRO_XL2TP_CTL:-/var/run/xl2tpd/l2tp-control}"
+    for _attempt in 1 2 3 4 5; do
+        [ -p "$_ctl" ] && break
+        sleep 1
+    done
+    [ -p "$_ctl" ] || return 1
+    xl2tpd-control -c "$_ctl" disconnect-lac f50pro >/dev/null 2>&1 || true
+    xl2tpd-control -c "$_ctl" remove-lac f50pro >/dev/null 2>&1 || true
+    xl2tpd-control -c "$_ctl" add-lac f50pro pppoptfile=/etc/ppp/options.f50pro lns="$1" >/dev/null 2>&1 || return 1
+    xl2tpd-control -c "$_ctl" connect-lac f50pro >/dev/null 2>&1
 }
 
 do_up() {
@@ -147,19 +161,7 @@ EOF
     if [ -x /etc/init.d/xl2tpd ]; then /etc/init.d/xl2tpd restart >/dev/null 2>&1 || true; fi
     have xl2tpd-control || { printf 'error:xl2tpd_control_missing'; return 0; }
 
-    # 清理旧会话后重建
-    _ctl="${F50PRO_XL2TP_CTL:-/var/run/xl2tpd/l2tp-control}"
-    xl2tpd-control -c "$_ctl" disconnect-lac f50pro >/dev/null 2>&1 || true
-    xl2tpd-control -c "$_ctl" remove-lac f50pro >/dev/null 2>&1 || true
-    # 1.3.18 的 add-lac 需要带参数（参考 /lib/netifd/proto/l2tp.sh）：
-    #   add-lac <name> pppoptfile=<file> lns=<server>
-    _add_out="$(xl2tpd-control -c "$_ctl" add-lac f50pro pppoptfile=/etc/ppp/options.f50pro lns="$_server" 2>&1)" || true
-    _con_out="$(xl2tpd-control -c "$_ctl" connect-lac f50pro 2>&1)" || true
-    case "$_add_out$_con_out" in
-        *error*|*Error*|*failed*|*Failed*)
-            printf 'error:l2tp_control:%s' "$(printf '%s' "$_add_out$_con_out" | tr '\n' ' ' | cut -c1-120)"
-            return 0 ;;
-    esac
+    connect_lac "$_server" || { printf 'error:l2tp_control'; return 0; }
 
     sleep 4
     tunnel_up && printf 'up' || printf 'started'

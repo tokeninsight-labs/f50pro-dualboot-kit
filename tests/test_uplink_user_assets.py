@@ -1222,3 +1222,28 @@ def test_cfgpull_daemon_backoff_and_reset(tmp_path: Path) -> None:
     expected = [60, 180, 540, 900, 900, 900, 60]
     assert len(delays) == len(expected)
     assert all(base <= actual <= base + 60 for base, actual in zip(expected, delays))
+
+
+@pytest.mark.parametrize('failure', ['', 'timeout', 'add-lac', 'connect-lac'])
+def test_l2tp_waits_for_control_pipe(tmp_path: Path, failure: str) -> None:
+    connector = ASSET_DIR / 'f50pro-uplink-connector.sh'
+    control = tmp_path / 'xl2tpd-control'
+    control.write_text('''#!/bin/sh
+[ -p "$2" ] || exit 2
+echo "$3" >> calls
+[ "$3" != "$FAIL" ] || exit 255
+''')
+    control.chmod(0o755)
+    result = subprocess.run(['sh', '-c', '''
+. "$0" >/dev/null
+sleep() { [ "$FAIL" = timeout ] || mkfifo control; }
+connect_lac example.test
+''', str(connector)], cwd=tmp_path, timeout=5,
+        env=dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", F50PRO_XL2TP_CTL='control', FAIL=failure))
+    assert (result.returncode == 0) == (not failure)
+    calls = tmp_path / 'calls'
+    if failure == 'timeout':
+        assert not calls.exists()
+    else:
+        assert calls.read_text().splitlines() == ['disconnect-lac', 'remove-lac', 'add-lac'] + (
+            [] if failure == 'add-lac' else ['connect-lac'])
