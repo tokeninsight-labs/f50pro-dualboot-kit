@@ -910,6 +910,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vf.add_argument("--expected-openwrt-slot", choices=["a", "b", "_a", "_b"])
     p_vf.add_argument("--expected-android-slot", choices=["a", "b", "_a", "_b"])
     p_vf.add_argument("--openclash", action="store_true")
+    p_vf.add_argument("--uplink-split", action="store_true", help="Test standalone split routing locally")
     p_vf.add_argument("--adb-serial")
     p_vf.add_argument("--plan", type=Path, help="Optional flash_plan.json to bind expected Android/OpenWrt A/B slot layout")
     p_vf.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS_DIR)
@@ -1223,6 +1224,7 @@ def main(argv: list[str] | None = None) -> int:
             cfg_device_key_file=args.cfg_device_key_file,
             cfg_pubkey_file=args.cfg_pubkey_file,
             cfg_interval=args.cfg_interval,
+            standalone_mihomo=args.standalone_mihomo,
             geodata_dir=args.geodata_dir,
             base_whitelist_file=args.base_whitelist_file,
             l2tp_pkg_dir=getattr(args, "l2tp_pkg_dir", None),
@@ -1271,6 +1273,7 @@ def main(argv: list[str] | None = None) -> int:
             expected_active_os=args.expected_active_os,
             tools_dir=args.tools_dir,
             check_openclash=args.openclash,
+            check_uplink_split=args.uplink_split,
             serial=args.adb_serial,
             out_path=_rel(args.out) if args.out else None,
             plan_path=_rel(args.plan) if getattr(args, "plan", None) else None,

@@ -185,6 +185,16 @@ payload 里的 `assets[]` 是**版本索引**（`name` / `kind` / `rev` / `sha25
 
 ## 安装
 
+`provision-openwrt --standalone-mihomo` 从缓存的 `openclash_offline` 发布包校验并提取
+`mihomo`、`GeoSite.dat` 和 `Country.mmdb` 到 `/etc/f50pro/uplink/mihomo/`。
+通过 `--geodata-dir` 可提供初始数据库。重复安装保留已有的独立数据库和已同步的规则。
+这个选项与 `--openclash` 互斥，后者仍可用于需要完整插件的环境。
+
+`verify --uplink-split` 在 OpenWrt 端执行 `f50pro-uplink.sh verify-split`。
+它核对已同步的资产摘要、测试配置能否加载，并用回环 HTTP 请求验证默认直连、
+域名规则和 GEOSITE 分流。测试专线使用拒绝出站，无需真实账号，不更改设备开关、DNS 或路由。
+启用专线时还核对 TUN 与策略路由。实际 PPP 和 SOCKS5 出口需要另做链路测试。
+
 **正常路径：`provision-openwrt` 自动安装**（`_ensure_uplink_user`）——上传资产 → `sh -n` 语法闸门 →
 执行 `install.sh` → 等 rpcd 注册 → 读两个服务的 `status`。账号密码默认取本次应用的 root 密码，
 可用 `--user-account-password` 指定不同值。

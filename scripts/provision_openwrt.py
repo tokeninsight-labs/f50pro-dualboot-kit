@@ -27,6 +27,7 @@ from common import (
     ASSETS_DIR,
     DEFAULT_CACHE_DIR,
     DEFAULT_TOOLS_DIR,
+    MANIFEST_PATH,
     PROFILES,
     REPO_ROOT,
     AuthContext,
@@ -1141,7 +1142,9 @@ def _ensure_cfgpull_setup(
     # 6) 版本基线 + 启用服务
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     versions = json.dumps({"config": 0, "assets": {}, "source": "provision-base", "at": stamp})
-    sftp_put_bytes(sftp, (versions + "\n").encode("utf-8"), "/etc/f50pro/uplink/versions.json", mode=0o600)
+    rc, _, _ = ssh_run(ssh, "test ! -e /etc/f50pro/uplink/versions.json", check=False)
+    if rc == 0:
+        sftp_put_bytes(sftp, (versions + "\n").encode("utf-8"), "/etc/f50pro/uplink/versions.json", mode=0o600)
     ssh_run(
         ssh,
         "for s in f50pro-cfgpull f50pro-report; do "
@@ -2119,6 +2122,48 @@ def _build_builtin_kmods_apk_v2(kver: str, provides: list[str]) -> bytes:
     return ctrl_buf.getvalue() + data_gz
 
 
+MIHOMO_DIR = "/etc/f50pro/uplink/mihomo"
+
+
+def read_mihomo_bundle(archive: Path, geodata_dir: Path | None = None) -> dict[str, bytes]:
+    """Read only the standalone core and databases from the release archive."""
+    meta = read_verified_json(MANIFEST_PATH)["packs"]["openclash_offline"]
+    raw = archive.read_bytes()
+    if sha256_bytes(raw) != meta["sha256"]:
+        raise ValueError("Mihomo offline archive SHA-256 mismatch")
+    with tarfile.open(fileobj=io.BytesIO(raw)) as pack:
+        cores = [m for m in pack if m.isfile() and re.fullmatch(r"packages/mihomo-linux-arm64[^/]*\.gz", m.name)]
+        if len(cores) != 1:
+            raise ValueError("Expected one ARM64 Mihomo core")
+        files = {"mihomo": gzip.decompress(pack.extractfile(cores[0]).read())}
+        for name in ("GeoSite.dat", "Country.mmdb"):
+            override = geodata_dir / name if geodata_dir else None
+            files[name] = (override.read_bytes() if override and override.is_file()
+                           else pack.extractfile("geo/" + name).read())
+    if not all(files.values()):
+        raise ValueError("Empty Mihomo core or geodata")
+    return files
+
+
+def _install_standalone_mihomo(ssh, sftp, files: dict[str, bytes]) -> dict[str, str]:
+    ssh_run(ssh, f"mkdir -p {MIHOMO_DIR} && chmod 700 /etc/f50pro/uplink {MIHOMO_DIR}")
+    result = {}
+    for name, data in files.items():
+        dest = f"{MIHOMO_DIR}/{name}"
+        if name != "mihomo":
+            # Preserve downloaded databases. Replace legacy symlinks by atomic rename.
+            rc, _, _ = ssh_run(ssh, f"test -s {dest} && test ! -L {dest}", check=False)
+            if rc == 0:
+                result[name] = "preserved"
+                continue
+        digest = sha256_bytes(data)
+        sftp_put_bytes(sftp, data, dest, mode=0o755 if name == "mihomo" else 0o644)
+        ssh_run(ssh, f"echo '{digest}  {dest}' | sha256sum -c -")
+        result[name] = digest
+    ssh_run(ssh, f"{MIHOMO_DIR}/mihomo -v && test -c /dev/net/tun")
+    return result
+
+
 def _install_openclash_offline(
     ssh,
     sftp,
@@ -3038,6 +3083,7 @@ def provision_openwrt(
     tools_dir: Path = DEFAULT_TOOLS_DIR,
     cache_dir: Path = DEFAULT_CACHE_DIR,
     include_openclash: bool = False,
+    standalone_mihomo: bool = False,
     isolate_host: bool = True,
     out_dir: Path | None = None,
     reboot_after: bool = True,
@@ -3066,6 +3112,12 @@ def provision_openwrt(
         raise ValueError(f"Profile {profile_id} does not include OpenWrt")
     validate_openwrt_wifi_password(wifi_password)
     _read_cfgpull_keys(cfg_device_key_file, cfg_pubkey_file)
+    mihomo_files = None
+    if standalone_mihomo:
+        if include_openclash:
+            raise ValueError("Choose either --standalone-mihomo or --openclash")
+        meta = read_verified_json(MANIFEST_PATH)["packs"]["openclash_offline"]
+        mihomo_files = read_mihomo_bundle(cache_dir / meta["filename"], geodata_dir)
     if generate_password and not root_password and out_dir is None and credentials_file is None:
         raise ValueError(
             "--generate-password requires --out-dir or --credentials-file so the generated OpenWrt root password can be persisted"
@@ -3542,6 +3594,16 @@ def provision_openwrt(
     try:
         sftp_final = open_remote_fs(ssh_final)
 
+        mihomo_res = None
+        if mihomo_files:
+            mihomo_res = _install_standalone_mihomo(ssh_final, sftp_final, mihomo_files)
+            geodata_dir = None  # already seeded without overwriting managed databases
+            # Do not restore a withdrawn provider on a previously synced device.
+            rc, _, _ = ssh_run(ssh_final, "cd /etc/f50pro/uplink && "
+                               "(test -e config_version || test -e assets.versions || test -e versions.json)", check=False)
+            if rc == 0:
+                base_whitelist_file = None
+
         # Restricted-user services (user-facing backend): install once the admin surface is settled.
         # The restricted account's password defaults to the root password applied in this run (units whose
         # label carries one password use the same value); pass user_account_password to keep them different.
@@ -3606,6 +3668,7 @@ def provision_openwrt(
         "usb_net_plan": usb_plan,
         "usb_net_transition": transition_meta,
         "openclash": oc_res,
+        "standalone_mihomo": mihomo_res,
         "slot_b_bcab": bc_info,
         "password_updated": bool(applied_pw),
         "credentials_file": cred_path,
@@ -3621,6 +3684,7 @@ def add_cfgpull_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--cfg-device-key-file", type=Path, help="含 64 位 hex 的 HMAC 设备密钥文件")
     parser.add_argument("--cfg-pubkey-file", type=Path, help="配置验签公钥（缺省保留设备原公钥）")
     parser.add_argument("--cfg-interval", type=int, default=None, help="拉取间隔秒（默认 900）")
+    parser.add_argument("--standalone-mihomo", action="store_true", help="Install only Mihomo and geodata from the cached offline archive")
     parser.add_argument("--geodata-dir", type=Path, help="基线 GeoSite.dat / Country.mmdb 目录")
     parser.add_argument("--base-whitelist-file", type=Path, help="基线白名单 rule-provider（yaml）")
 
@@ -3693,6 +3757,7 @@ def main() -> int:
         tools_dir=args.tools_dir,
         cache_dir=args.cache_dir,
         include_openclash=args.openclash,
+        standalone_mihomo=args.standalone_mihomo,
         isolate_host=not args.no_host_isolate,
         out_dir=out,
         reboot_after=not args.no_reboot,

@@ -332,3 +332,66 @@ def test_provision_cli_forwards_cfgpull_options(monkeypatch: pytest.MonkeyPatch,
         argv.extend(["--" + name.replace("_", "-"), str(value)])
     assert kit.main(argv) == 0
     assert {name: passed[name] for name in options} == options
+
+
+def test_standalone_bundle_and_install(monkeypatch, tmp_path):
+    import gzip
+    import io
+    import tarfile
+
+    archive = tmp_path / "bundle.tar.gz"
+    with tarfile.open(archive, "w:gz") as pack:
+        for name, body in [("packages/mihomo-linux-arm64-test.gz", gzip.compress(b"core")),
+                           ("packages/plugin.apk", b"unused"), ("geo/GeoSite.dat", b"geo"),
+                           ("geo/Country.mmdb", b"db")]:
+            info = tarfile.TarInfo(name)
+            info.size = len(body)
+            pack.addfile(info, io.BytesIO(body))
+    digest = po.sha256_file(archive)
+    monkeypatch.setattr(po, "read_verified_json", lambda _: {"packs": {"openclash_offline": {"sha256": digest}}})
+    (tmp_path / "Country.mmdb").write_bytes(b"local")
+    files = po.read_mihomo_bundle(archive, tmp_path)
+    assert files == {"mihomo": b"core", "GeoSite.dat": b"geo", "Country.mmdb": b"local"}
+    cmds, sftp = _wire(monkeypatch, ubus_ok=True)
+
+    def probe(_ssh, cmd, **kwargs):
+        cmds.append(cmd)
+        return (1 if cmd.startswith("test -s") and "Country.mmdb" in cmd else 0), "", ""
+
+    monkeypatch.setattr(po, "ssh_run", probe)
+    result = po._install_standalone_mihomo(None, sftp, files)
+    assert result["GeoSite.dat"] == "preserved"
+    assert sftp.files == {f"{po.MIHOMO_DIR}/mihomo": (b"core", 0o755),
+                          f"{po.MIHOMO_DIR}/Country.mmdb": (b"local", 0o644)}
+    assert all("openclash" not in cmd and "apk " not in cmd for cmd in cmds)
+    archive.write_bytes(b"corrupted")
+    with pytest.raises(ValueError, match="SHA-256"):
+        po.read_mihomo_bundle(archive)
+
+
+def test_standalone_cli_and_optional_openclash(monkeypatch):
+    import kit
+
+    passed = {}
+    monkeypatch.setattr(kit, "assert_preflight_ready", lambda **kw: None)
+    monkeypatch.setattr(kit, "provision_openwrt", lambda **kw: passed.update(kw) or {})
+    monkeypatch.setattr(kit, "verify_environment", lambda **kw: passed.update(kw) or {"overall_status": "PASS"})
+    argv = ["provision-openwrt", "--profile", "3-dual-full", "--plan", "plan.json"]
+    assert kit.main(argv + ["--standalone-mihomo"]) == 0
+    assert passed["standalone_mihomo"] and not passed["include_openclash"]
+    assert kit.main(argv + ["--openclash"]) == 0
+    assert passed["include_openclash"] and not passed["standalone_mihomo"]
+    assert kit.main(["verify", "--uplink-split"]) == 0
+    assert passed["check_uplink_split"] and not passed["check_openclash"]
+
+
+@pytest.mark.parametrize("ok", [True, False, None])
+def test_split_gate_is_required_only_for_active_openwrt(ok):
+    args = dict(profile_id="3-dual-full", host_routes={"usb_default_route_leak": False},
+                openwrt=dict(BASE, uplink_split_ok=ok), android={}, check_uplink_split=True)
+    report = evaluate_e2e_checks(**args, expected_active_os="openwrt")
+    assert report["checks"]["openwrt_uplink_split"]["status"] == ("PASS" if ok else "FAIL")
+    assert "openclash_9090" not in report["checks"]
+    if not ok:
+        assert report["overall_status"] == "FAIL"
+    assert "openwrt_uplink_split" not in evaluate_e2e_checks(**args, expected_active_os="android")["checks"]
