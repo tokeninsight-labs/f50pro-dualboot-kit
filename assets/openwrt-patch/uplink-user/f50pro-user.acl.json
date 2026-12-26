@@ -14,7 +14,8 @@
 				"f50pro-repeater": ["connect", "disconnect"],
 				"f50pro-sim": ["set_slot"],
 				"f50pro-uplink": ["enable", "disable", "set_exit"],
-				"f50pro-wifi": ["update"]
+				"f50pro-wifi": ["update"],
+				"session": ["destroy"]
 			}
 		}
 	}

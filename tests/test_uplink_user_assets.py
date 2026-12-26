@@ -57,6 +57,7 @@ def test_acl_grants_only_whitelisted_methods() -> None:
     assert grp["write"]["ubus"] == {
         "f50pro-repeater": ["connect", "disconnect"],
         "f50pro-wifi": ["update"],
+        "session": ["destroy"],
         "f50pro-sim": ["set_slot"],
         "f50pro-uplink": ["enable", "disable", "set_exit"],
     }

@@ -45,6 +45,8 @@
 
 `supported:false` 表示本机探测不到可用的厂商方法（界面应显示"不支持"并禁用操作）。
 
+受限账号可通过 HTTP `/ubus` 调用 `session.destroy` 注销当前会话，参数传空对象，由 HTTP 服务填入当前会话 ID。
+
 `f50pro-wifi.status` 只返回本机热点名称。`f50pro-wifi.update` 接收 `expected_ssid`、`ssid` 和可选 `key`，校验原名称和唯一主热点后提交并重载。受限账号不授予 UCI。
 
 ### ACL 组（`f50pro-user`）
@@ -66,7 +68,8 @@
         "f50pro-repeater": ["connect", "disconnect"],
         "f50pro-sim": ["set_slot"],
         "f50pro-uplink": ["enable", "disable", "set_exit"],
-        "f50pro-wifi": ["update"]
+        "f50pro-wifi": ["update"],
+        "session": ["destroy"]
       }
     }
   }
