@@ -5,7 +5,7 @@
 
 | 文件 | 落点 | 作用 |
 |---|---|---|
-| `f50pro-uplink.rpcd` | `/usr/libexec/rpcd/f50pro-uplink` | rpcd 插件：`status/enable/disable/reload/diag` |
+| `f50pro-uplink.rpcd` | `/usr/libexec/rpcd/f50pro-uplink` | rpcd 插件：`status/enable/disable/exits/set_exit/reload/diag` |
 | `f50pro-uplink.sh` | `/usr/libexec/f50pro-uplink.sh` | **状态机 + 路由 + kill-switch**（唯一权威） |
 | `f50pro-uplink-connector.sh` | `/usr/libexec/f50pro-uplink-connector.sh` | 隧道连接器（L2TP：xl2tpd + ppp，可选 strongswan） |
 | `f50pro-cfgpull.sh` | `/usr/libexec/f50pro-cfgpull.sh` | 拉取签名配置并渲染 `config.env` / `exits.json` / 规则（不影响用户开关与已选出口） |
@@ -23,9 +23,11 @@
 
 | 方法 | 入参 | 返回 |
 |---|---|---|
-| `status` | `{}` | `{ok, enabled, state:"down"\|"connecting"\|"up"\|"error", mode, since, iface?, error?}` |
+| `status` | `{}` | `{ok, enabled, state:"down"\|"connecting"\|"up"\|"error", mode, since, iface?, error?, exit}` |
 | `enable` | `{}` | `{ok, accepted:true, enabled:true}` |
 | `disable` | `{}` | `{ok, accepted:true, enabled:false}` |
+| `exits` | `{}` | `{ok, supported, current, exits}`（仅公开字段） |
+| `set_exit` | `{id}` | `{ok, accepted:true, current}` 或 `{ok:0, error}` |
 | `reload` | `{}` | `{ok, reloaded:true}`（管理面） |
 | `diag` | `{}` | `{ok, ...}`（管理面，不含凭据） |
 
@@ -45,14 +47,25 @@
 ```json
 {
   "f50pro-user": {
-    "read":  { "ubus": { "f50pro-repeater": ["status","scan"],
-                         "f50pro-sim": ["status"],
-                         "f50pro-uplink": ["status"] },
-               "uci": ["wireless","network"] },
-    "write": { "ubus": { "f50pro-repeater": ["connect","disconnect"],
-                         "f50pro-sim": ["set_slot"],
-                         "f50pro-uplink": ["enable","disable"] },
-               "uci": ["wireless"] }
+    "description": "F50 Pro 使用者：Wi-Fi / 中继 / SIM 槽位 / 海外网络开关",
+    "read": {
+      "ubus": {
+        "f50pro-repeater": ["status", "scan"],
+        "f50pro-sim": ["status"],
+        "f50pro-uplink": ["status", "exits"],
+        "uci": ["get"]
+      },
+      "uci": ["wireless"]
+    },
+    "write": {
+      "ubus": {
+        "f50pro-repeater": ["connect", "disconnect"],
+        "f50pro-sim": ["set_slot"],
+        "f50pro-uplink": ["enable", "disable", "set_exit"],
+        "uci": ["set", "commit"]
+      },
+      "uci": ["wireless"]
+    }
   }
 }
 ```
