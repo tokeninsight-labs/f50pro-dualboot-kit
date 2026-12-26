@@ -53,15 +53,15 @@ def test_acl_grants_only_whitelisted_methods() -> None:
         "f50pro-sim": ["status"],
         "f50pro-uplink": ["status", "exits"],
         # rpcd 的 uci 是 ubus 对象：除了下面 "uci" 文件授权，还必须给这些方法（否则 uci.get 一律 Access denied）
-        "uci": ["get", "state", "changes", "configs"],
+        "uci": ["get"],
     }
     assert grp["write"]["ubus"] == {
         "f50pro-repeater": ["connect", "disconnect"],
         "f50pro-sim": ["set_slot"],
         "f50pro-uplink": ["enable", "disable", "set_exit"],
-        "uci": ["set", "delete", "commit", "apply", "add", "rename", "order"],
+        "uci": ["set", "commit"],
     }
-    assert grp["read"]["uci"] == ["wireless", "network"]
+    assert grp["read"]["uci"] == ["wireless"]
     assert grp["write"]["uci"] == ["wireless"]
 
 

@@ -115,9 +115,13 @@ def _acl_problem(raw: str) -> str:
     for bad in ACL_FORBIDDEN:
         if bad in blob:
             return f"ACL group grants forbidden capability ({bad})"
-    write_uci = ((group.get("write") or {}).get("uci")) or []
-    if list(write_uci) != ["wireless"]:
-        return f"ACL write.uci must be ['wireless'], got {list(write_uci)!r}"
+    write = group.get("write")
+    write_uci = write.get("uci") if isinstance(write, dict) else None
+    if write_uci != ["wireless"]:
+        return f"ACL write.uci must be ['wireless'], got {write_uci!r}"
+    expected = read_json(REPO_ROOT / "assets/openwrt-patch/uplink-user/f50pro-user.acl.json")
+    if doc != expected:
+        return "ACL differs from the shipped restricted-user policy"
     return ""
 
 

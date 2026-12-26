@@ -123,21 +123,7 @@ def _checks(openwrt: dict) -> dict:
     return rep["checks"]
 
 
-GOOD_ACL = json.dumps(
-    {
-        "f50pro-user": {
-            "read": {
-                "ubus": {
-                    "f50pro-repeater": ["status", "scan"],
-                    "f50pro-sim": ["status"],
-                    "f50pro-uplink": ["status"],
-                },
-                "uci": ["wireless", "network"],
-            },
-            "write": {"ubus": {"f50pro-repeater": ["connect", "disconnect"], "f50pro-sim": ["set_slot"], "f50pro-uplink": ["enable", "disable"]}, "uci": ["wireless"]},
-        }
-    }
-)
+GOOD_ACL = (ASSET_DIR / "f50pro-user.acl.json").read_text(encoding="utf-8")
 
 BASE = {"reachable": True, "model": "f50pro", "slot_suffix": "_b", "luci_http_status": 200}
 
@@ -189,6 +175,14 @@ def test_acl_that_allows_network_write_fails() -> None:
     checks = _checks(dict(BASE, user_backend={"uplink_dir": "1", "uplink_obj": "f50pro-uplink", "sim_obj": "f50pro-sim", "acl": json.dumps(bad)}))
     assert checks["openwrt_uplink_acl"]["status"] == "FAIL"
     assert "write.uci" in checks["openwrt_uplink_acl"]["detail"]
+
+
+@pytest.mark.parametrize("methods", [["set"], ["set", "commit", "apply"]])
+def test_acl_matches_installed_methods(methods) -> None:
+    acl = json.loads(GOOD_ACL)
+    acl["f50pro-user"]["write"]["ubus"]["uci"] = methods
+    checks = _checks(dict(BASE, user_backend={"uplink_dir": "1", "acl": json.dumps(acl)}))
+    assert checks["openwrt_uplink_acl"]["status"] == "FAIL"
 
 
 def test_installer_sets_rpcd_password_pointer() -> None:
