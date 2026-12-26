@@ -558,6 +558,8 @@ supervise() {
 # ---------- 输出（JSON，供 rpcd 与测试使用） ----------
 emit_status() {
     _en=0; enabled && _en=1
+    _allowed=false; feature_allowed && _allowed=true
+    _configured=false; [ -n "$(cfg UPLINK_L2TP_SERVER '')" ] && _configured=true
     _st="$(state_get STATE)"; [ -n "$_st" ] || _st="down"
     _since="$(state_get SINCE)"; [ -n "$_since" ] || _since="$(date +%s)"
     _err="$(state_get ERROR)"
@@ -565,8 +567,8 @@ emit_status() {
     _if="$(tunnel_iface 2>/dev/null || true)"
     # socks5 数据面：对外暴露的 iface 是 TUN 设备
     mihomo_running && tun_ready && _if="$(tun_iface)"
-    printf '{"ok":1,"enabled":%s,"state":"%s","mode":"%s","since":%s,"iface":"%s","error":"%s","exit":%s}\n' \
-        "$_en" "$_st" "$(json_esc "$_mode")" "$_since" "$(json_esc "${_if:-}")" "$(json_esc "$_err")" \
+    printf '{"ok":1,"enabled":%s,"feature_allowed":%s,"configured":%s,"state":"%s","mode":"%s","since":%s,"iface":"%s","error":"%s","exit":%s}\n' \
+        "$_en" "$_allowed" "$_configured" "$_st" "$(json_esc "$_mode")" "$_since" "$(json_esc "${_if:-}")" "$(json_esc "$_err")" \
         "$(emit_exit_obj)"
 }
 
@@ -649,17 +651,19 @@ EOF
 case "${1:-}" in
     verify-split) verify_split ;;
     status)  emit_status ;;
-    enable)
-        mkdir -p "$CFG_DIR" 2>/dev/null || true
-        printf '1\n' > "$ENABLED_FILE" 2>/dev/null
-        state_write connecting ""
-        tick
-        printf '{"ok":1,"accepted":true,"enabled":true}\n' ;;
-    disable)
-        mkdir -p "$CFG_DIR" 2>/dev/null || true
-        printf '0\n' > "$ENABLED_FILE" 2>/dev/null
-        tick
-        printf '{"ok":1,"accepted":true,"enabled":false}\n' ;;
+    enable|disable)
+        flag=0; value=false
+        if [ "$1" = enable ]; then
+            feature_allowed || { echo '{"ok":0,"error":"not_allowed"}'; exit 0; }
+            [ -n "$(cfg UPLINK_L2TP_SERVER '')" ] || { echo '{"ok":0,"error":"not_configured"}'; exit 0; }
+            flag=1; value=true
+        fi
+        mkdir -p "$CFG_DIR" && printf '%s\n' "$flag" > "$ENABLED_FILE.$$" && mv -f "$ENABLED_FILE.$$" "$ENABLED_FILE" || {
+            rm -f "$ENABLED_FILE.$$"; echo '{"ok":0,"error":"save_failed"}'; exit 0
+        }
+        [ "$flag" = 0 ] || state_write connecting ""
+        tick || { echo '{"ok":0,"error":"apply_failed"}'; exit 0; }
+        printf '{"ok":1,"accepted":true,"enabled":%s}\n' "$value" ;;
     reload)
         tick || { printf '{"ok":0,"reloaded":false}\n'; exit 1; }
         printf '{"ok":1,"reloaded":true}\n' ;;

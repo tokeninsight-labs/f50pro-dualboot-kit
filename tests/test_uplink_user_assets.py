@@ -289,10 +289,18 @@ def test_reload_assets_falls_back_to_restart(sandbox: dict[str, Path]) -> None:
 
 
 def test_enable_disable_writes_flag(sandbox: dict[str, Path]) -> None:
-    out = _run_uplink(sandbox, ["enable"])
+    assert _run_uplink(sandbox, ["enable"])["error"] == "not_configured"
+    cfg = sandbox["cfg"] / "config.env"
+    cfg.write_text("UPLINK_FEATURE_ALLOWED=0\nUPLINK_L2TP_SERVER=vpn.example\n")
+    assert _run_uplink(sandbox, ["enable"])["error"] == "not_allowed"
+    st = _run_uplink(sandbox, ["status"])
+    assert st["feature_allowed"] is False and st["configured"] is True and not st["enabled"]
+    cfg.write_text("UPLINK_FEATURE_ALLOWED=1\nUPLINK_L2TP_SERVER=vpn.example\n")
+    _add_mihomo_stub(sandbox)
+    out = _run_dataplane(sandbox, ["enable"])
     assert out["accepted"] is True and out["enabled"] is True
     assert (sandbox["cfg"] / "enabled").read_text().strip() == "1"
-    out = _run_uplink(sandbox, ["disable"])
+    out = _run_dataplane(sandbox, ["disable"])
     assert out["accepted"] is True and out["enabled"] is False
     assert (sandbox["cfg"] / "enabled").read_text().strip() == "0"
 
@@ -1060,7 +1068,8 @@ def test_explicit_empty_pool_allows_ppp_and_preserves_selection(sandbox):
 
 def test_policy_priority_conflict_does_not_replace_foreign_rule(sandbox):
     (sandbox["tmp"] / "ip.log.rules").write_text("10502: from all lookup 77\n")
-    _run_uplink(sandbox, ["enable"])
+    (sandbox["cfg"] / "config.env").write_text("UPLINK_L2TP_SERVER=vpn.example\n")
+    assert _run_uplink(sandbox, ["enable"])["error"] == "apply_failed"
     assert (sandbox["tmp"] / "ip.log").read_text().strip() == "ip -4 rule show"
     assert _run_uplink(sandbox, ["status"])["error"] == "policy_route_failed"
 

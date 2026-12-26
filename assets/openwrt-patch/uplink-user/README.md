@@ -24,13 +24,15 @@
 
 | 方法 | 入参 | 返回 |
 |---|---|---|
-| `status` | `{}` | `{ok, enabled, state:"down"\|"connecting"\|"up"\|"error", mode, since, iface?, error?, exit}` |
+| `status` | `{}` | `{ok, enabled, feature_allowed, configured, state:"down"\|"connecting"\|"up"\|"error", mode, since, iface?, error?, exit}` |
 | `enable` | `{}` | `{ok, accepted:true, enabled:true}` |
 | `disable` | `{}` | `{ok, accepted:true, enabled:false}` |
 | `exits` | `{}` | `{ok, supported, current, exits}`（仅公开字段） |
 | `set_exit` | `{id}` | `{ok, accepted:true, current}` 或 `{ok:0, error}` |
 | `reload` | `{}` | `{ok, reloaded:true}`（管理面） |
 | `diag` | `{}` | `{ok, ...}`（管理面，不含凭据） |
+
+`enabled` 为本机偏好，`feature_allowed` 表示许可，`configured` 表示专线地址已配置。未获许可时直连，禁止开启。`up` 仅表示分流入口已就绪，仍需检查错误。
 
 `error` 取值：`not_configured` / `missing_dependency:xl2tpd|ppp|strongswan` / 空。
 
