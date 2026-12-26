@@ -178,6 +178,8 @@ payload 里的 `assets[]` 是**版本索引**（`name` / `kind` / `rev` / `sha25
 
 ### 状态上报
 
+可选只读诊断默认关闭。部署方单独安装可信的 `/usr/libexec/f50diag` 并在 `cfgpull.conf` 显式设置 `REPORT_DIAGNOSTICS=1` 后，设备上报 `remote_boot`（本次启动 UUID），默认间隔缩短至 60 秒。收到 `remote` 时将响应经标准输入交给诊断程序，参数依次为本地管理地址、设备号、实验标志（生产留空）。诊断程序必须独立校验签名、设备、启动标识和有效期，只向原 HTTPS 服务回连，只允许预设只读检查。上报脚本不执行响应内的命令。
+
 `f50pro-report.sh` 复用上面的 `CFGPULL_URL` / `CFGPULL_DEVICE_ID` / `device.key`，
 把 `f50pro-uplink.sh status` 的结果与配置指纹 POST 到
 `/v1/device/{device_id}/status`（同样 HMAC 签名，覆盖路径）。

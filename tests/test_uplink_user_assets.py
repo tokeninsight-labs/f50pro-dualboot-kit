@@ -965,6 +965,7 @@ def test_report_sends_status_without_credentials(tmp_path: Path) -> None:
     assert r.returncode == 0, r.stderr
 
     body = json.loads(capture.read_text())
+    assert "remote_boot" not in body and r.stdout == ""
     assert body["state"] == "up" and body["mode"] == "socks5"
     assert body["enabled"] is True and body["feature_allowed"] is True
     assert body["selected_exit_id"] == "hk-01"
