@@ -13,7 +13,7 @@
 | `f50pro-report.sh` | `/usr/libexec/f50pro-report.sh` | 上报运行状态（链路/当前出口/配置指纹/规则数），**不含凭据** |
 | `f50pro-report.init` | `/etc/init.d/f50pro-report` | 定时上报（默认 5 分钟） |
 | `f50pro-uplink.init` | `/etc/init.d/f50pro-uplink` | procd supervisor（每 3 s tick） |
-| `f50pro-sim.rpcd` | `/usr/libexec/rpcd/f50pro-sim` | rpcd 插件：`status/set_slot`（保守探测厂商方法） |
+| `f50pro-sim.rpcd` | `/usr/libexec/rpcd/f50pro-sim` | rpcd 插件：`status/set_slot`（逻辑数据卡切换） |
 | `f50pro-user.acl.json` | `/usr/share/rpcd/acl.d/f50pro-user.json` | 用户 ACL 组（默认拒绝 + 逐方法白名单） |
 | `install.sh` | — | 幂等安装器（`--dry-run` 可预览） |
 
@@ -37,8 +37,8 @@
 
 | 方法 | 入参 | 返回 |
 |---|---|---|
-| `status` | `{}` | `{ok, supported, current_slot, available_slots, online, reason?}` |
-| `set_slot` | `{slot:1\|2}` | `{ok, accepted}` / `{ok:0, error}` |
+| `status` | `{job_id?}` | `{ok, supported, current_slot, available_slots, online, reason?, job_state}` |
+| `set_slot` | `{slot:1\|2}` | `{ok, accepted, job_id}` / `{ok:0, error}` |
 
 `supported:false` 表示本机探测不到可用的厂商方法（界面应显示"不支持"并禁用操作）。
 
@@ -216,7 +216,7 @@ ubus call f50pro-uplink status                # 自检
 |---|---|
 | 状态机 / 路由 / kill-switch / rpcd 协议 / ACL | ✅ 已实现；`provision-openwrt` 自动安装并校验 rpcd 注册 |
 | L2TP 连接器（xl2tpd + ppp + 可选 strongswan） | 已在 OpenWrt 虚拟机验证 IKEv1 PSK 传输模式和 PPP 拨号。需要 swanctl、内核 IPsec 和 nftables XFRM 支持。协商失败时禁止明文拨号 |
-| SIM 槽位 | ⚠️ **保守探测**：厂商方法名未知时返回 `supported:false`，候选有歧义时拒绝调用写接口 |
+| SIM 槽位 | 通过 mu300dash 的 data_sim_get/set/status 切换逻辑数据卡，固件 0/1 对应 SIM 1/2。双卡未就绪时禁用。 |
 
 ### 为什么用 POSIX sh 而不是 ucode
 

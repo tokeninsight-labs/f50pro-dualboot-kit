@@ -133,8 +133,8 @@ def sandbox(tmp_path: Path) -> Iterator[dict[str, Path]]:
         "    print(json.dumps(doc['exits'])); sys.exit(0)\n"
         "if path == '@.selected':\n"
         "    emit(doc.get('selected')); sys.exit(0)\n"
-        "if path == '@.id':\n"
-        "    emit(doc.get('id')); sys.exit(0)\n"
+        "if re.fullmatch(r'@\\.\\w+', path): emit(doc.get(path[2:])); sys.exit(0)\n"
+        "if path.startswith('@.devices['): emit(doc['devices'][int(path[-2])]); sys.exit(0)\n"
         "if path.endswith('exits[*].id'):\n"
         "    for e in (doc.get('exits') or []): emit(e.get('id'))\n"
         "    sys.exit(0)\n"
@@ -1293,3 +1293,34 @@ ipsec_load
     assert (result.returncode == 0) == (not failure)
     calls = (tmp_path / 'calls').read_text()
     assert ('--initiate --child f50pro-l2tp' in calls) == (failure != '--load-all')
+
+
+def test_data_sim_job(sandbox):
+    ubus = sandbox['bin'] / 'ubus'
+    ubus.write_text('''#!/bin/sh
+case "$*" in
+  '-v list mu300dash') echo '"data_sim_set": {"target":"String"}' ;;
+  'call mu300dash data_sim_get {}') echo "$INFO" ;;
+  'call mu300dash data_sim_set {"target":"1"}') echo "$START" ;;
+  'call mu300dash data_sim_status {"id":"job1234567"}') echo '{"ok":1,"state":"done","snapshot":{"private":1}}' ;;
+  *) exit 1 ;;
+esac
+''')
+    ubus.chmod(0o755)
+    info = dict(ok=1, ready=True, actual_sim=0, saved_sim=1, devices=['a', 'b'], data_connected=True)
+    def call(method, **args):
+        env = dict(os.environ, PATH=f"{sandbox['bin']}:{os.environ['PATH']}", INFO=json.dumps(info), START=json.dumps(start))
+        return json.loads(subprocess.check_output(['sh', SIM_RPCD, 'call', method], env=env, text=True, input=json.dumps(args)))
+    start = dict(ok=1, started=1, id='job1234567')
+    status = call('status')
+    assert status['current_slot'] == 1 and status['available_slots'] == [1, 2]
+    assert call('set_slot', slot=2)['job_id'] == start['id']
+    assert call('set_slot', slot=1)['error'] == 'invalid_slot'
+    assert call('set_slot', slot=22)['error'] == 'invalid_slot'
+    start['ok'] = 0
+    assert call('set_slot', slot=2)['error'] == 'call_failed'
+    info['actual_sim'] = 1
+    result = call('status', job_id=start['id'])
+    assert result['current_slot'] == 2 and result['job_state'] == 'done' and 'snapshot' not in result
+    info['devices'][1] = ''
+    assert call('set_slot', slot=1)['ok'] == 0 and not call('status')['supported']
