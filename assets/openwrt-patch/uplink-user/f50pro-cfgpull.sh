@@ -351,7 +351,16 @@ sync_assets() {
 
 # ---------------------------------------------------------------- 拉取
 
-do_fetch() {
+# 定时检查与状态上报可能同时触发，后台服务不能继承锁。
+do_fetch() (
+    if have flock; then
+        exec 8>"$STATE_DIR/f50pro-cfgpull.lock" || return 1
+        flock -n 8 || return 1
+    fi
+    fetch_config 8>&-
+)
+
+fetch_config() {
     _base="$(conf_get CFGPULL_URL)"
     _dev="$(conf_get CFGPULL_DEVICE_ID)"
     if [ -z "$_base" ] || [ -z "$_dev" ]; then

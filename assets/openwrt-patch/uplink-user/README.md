@@ -11,7 +11,7 @@
 | `f50pro-cfgpull.sh` | `/usr/libexec/f50pro-cfgpull.sh` | 拉取签名配置并渲染 `config.env` / `exits.json` / 规则（不影响用户开关与已选出口） |
 | `f50pro-cfgpull.init` | `/etc/init.d/f50pro-cfgpull` | 定时拉取（默认 900s + 抖动；未配置时待机） |
 | `f50pro-report.sh` | `/usr/libexec/f50pro-report.sh` | 上报运行状态（链路/当前出口/配置指纹/规则数），**不含凭据** |
-| `f50pro-report.init` | `/etc/init.d/f50pro-report` | 定时上报（默认 5 分钟） |
+| `f50pro-report.init` | `/etc/init.d/f50pro-report` | 定时上报（默认 60 秒） |
 | `f50pro-uplink.init` | `/etc/init.d/f50pro-uplink` | procd supervisor（每 3 s tick） |
 | `f50pro-wifi.rpcd` | `/usr/libexec/rpcd/f50pro-wifi` | 本机热点名称与密码 |
 | `f50pro-sim.rpcd` | `/usr/libexec/rpcd/f50pro-sim` | rpcd 插件：`status/set_slot`（逻辑数据卡切换） |
@@ -181,13 +181,16 @@ payload 里的 `assets[]` 是**版本索引**（`name` / `kind` / `rev` / `sha25
 
 ### 状态上报
 
-可选只读诊断默认关闭。部署方单独安装可信的 `/usr/libexec/f50diag` 并在 `cfgpull.conf` 显式设置 `REPORT_DIAGNOSTICS=1` 后，设备上报 `remote_boot`（本次启动 UUID），默认间隔缩短至 60 秒。收到 `remote` 时将响应经标准输入交给诊断程序，参数依次为本地管理地址、设备号、实验标志（生产留空）。诊断程序必须独立校验签名、设备、启动标识和有效期，只向原 HTTPS 服务回连，只允许预设只读检查。上报脚本不执行响应内的命令。
+可选只读诊断默认关闭。部署方单独安装可信的 `/usr/libexec/f50diag` 并在 `cfgpull.conf` 显式设置 `REPORT_DIAGNOSTICS=1` 后，设备上报 `remote_boot`（本次启动 UUID）。收到 `remote` 时将响应经标准输入交给诊断程序，参数依次为本地管理地址、设备号、实验标志（生产留空）。诊断程序必须独立校验签名、设备、启动标识和有效期，只向原 HTTPS 服务回连，只允许预设只读检查。上报脚本不执行响应内的命令。
 
 `f50pro-report.sh` 复用上面的 `CFGPULL_URL` / `CFGPULL_DEVICE_ID` / `device.key`，
 把 `f50pro-uplink.sh status` 的结果与配置指纹 POST 到
 `/v1/device/{device_id}/status`（同样 HMAC 签名，覆盖路径）。
 
-可选的 `REPORT_INTERVAL`（默认 300 秒）与 `F50PRO_CLIENT_VERSION` 写在 `cfgpull.conf` 里。
+可选的 `REPORT_INTERVAL`（默认 60 秒）与 `F50PRO_CLIENT_VERSION` 写在 `cfgpull.conf` 里。
+上报响应可带 `config_version`（正整数）及 `config_sha256`（原始配置的 SHA-256）。初次同步、版本或摘要变化时立即调用本地拉取器，沿用配置验签和资产校验。成功后补报一次。用户开关和本地出口选择保持不变。
+同时升级两个脚本。快速同步使用 `flock` 与定时检查互斥，不依赖诊断。缺少 `flock` 或有效版本提示时，启动及每 900 秒加抖动的检查继续运行。
+
 `asset_count` 与 `assets_sha256` 来自同一份 `assets.versions` 快照。每行按下发顺序记录 `name rev sha256`，以 LF 结尾。
 下载失败时保留校验通过的旧版本，缺失文件不计数。服务端可独立核对配置指纹和资产版本。
 

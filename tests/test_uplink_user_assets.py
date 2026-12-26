@@ -695,6 +695,13 @@ def _serve_assets(payload: dict, assets: dict[str, tuple[int, bytes]]) -> tuple[
         def log_message(self, *a):  # 静音
             pass
 
+        def do_POST(self):
+            hits.append(self.path)
+            self.rfile.read(int(self.headers['Content-Length']))
+            hint = {'ok': True, 'config_version': payload.get('version'),
+                    'config_sha256': hashlib.sha256(json.dumps(payload).encode()).hexdigest()}
+            self._send(200, json.dumps(hint).encode())
+
         def do_GET(self):
             hits.append(self.path)
             name = self.path.rsplit("/", 1)[-1]
@@ -989,6 +996,63 @@ def test_report_sends_status_without_credentials(tmp_path: Path) -> None:
     uplink.write_text("#!/bin/sh\necho '{\"ok\":1,\"exit_mode\":\"default\",\"exit\":null}'\n")
     subprocess.run(["sh", str(REPORT_SH), "once"], env=env, check=True)
     assert json.loads(capture.read_text())["selected_exit_id"] == ""
+
+
+def test_report_triggers_signed_fetch_and_acknowledges_once(tmp_path: Path) -> None:
+    import fcntl
+
+    payload = _asset_payload([])
+    payload.update(device_id="dev1")
+    base, hits = _serve_assets(payload, {})
+    box = _cfgpull_sandbox(tmp_path, payload)
+    cfg = box["cfg"]
+    (cfg / "cfgpull.conf").write_text(f"CFGPULL_URL={base}\nCFGPULL_DEVICE_ID=dev1\n")
+    (cfg / "device.key").write_text("00" * 32)
+    (cfg / "pubkey.usign").write_text("test key")
+    (cfg / "enabled").write_text("0\n")
+    (cfg / "selected_exit").write_text("hk-01\n")
+    if not shutil.which("flock"):
+        flock = box["bin"] / "flock"
+        flock.write_text("#!/usr/bin/env python3\nimport fcntl, sys\n"
+                         "fcntl.flock(int(sys.argv[-1]), fcntl.LOCK_EX | fcntl.LOCK_NB)\n")
+        flock.chmod(0o755)
+    pull = box["bin"] / "pull"
+    shutil.copy(CFGPULL_SH, pull)
+    pull.chmod(0o755)
+    usign = box["bin"] / "usign"
+    usign.write_text("#!/bin/sh\nexit 1\n")
+    usign.chmod(0o755)
+    env = dict(os.environ, PATH=f"{box['bin']}:{os.environ['PATH']}", F50PRO_UPLINK_CFG_DIR=str(cfg),
+               F50PRO_UPLINK_STATE_DIR=str(box["state"]), F50PRO_UPLINK_BIN="/bin/true",
+               F50PRO_UPLINK_NO_RELOAD="1", F50PRO_CFGPULL_BIN=str(pull))
+    status = "/v1/device/dev1/status"
+    config = "/v1/device/dev1/uplink.json"
+
+    def report(*expected):
+        hits.clear()
+        r = subprocess.run(["sh", str(REPORT_SH), "once"], env=env, capture_output=True, timeout=15, check=True)
+        assert not r.stdout and hits == [status, *expected], (hits, r.stderr)
+
+    for version in (None, 0, -1, "2x"):
+        payload["version"] = version
+        report()
+    payload["version"] = 1
+    with (box["state"] / "f50pro-cfgpull.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        report()
+    report(config, config + ".sig")
+    assert not (cfg / "config_version").exists()
+    usign.write_text("#!/bin/sh\nexit 0\n")
+    report(config, config + ".sig", status)
+    report()
+    payload.update(version=2, exits=[])
+    report(config, config + ".sig", status)
+    assert (cfg / "config_version").read_text().strip() == "2"
+    assert json.loads((cfg / "exits.json").read_text())["exits"] == []
+    assert (cfg / "selected_exit").read_text() == "hk-01\n" and (cfg / "enabled").read_text() == "0\n"
+    (cfg / ".config.sha256").unlink()
+    report(config, config + ".sig", status)
+    report()
 
 
 def test_report_without_config_is_noop(tmp_path: Path) -> None:

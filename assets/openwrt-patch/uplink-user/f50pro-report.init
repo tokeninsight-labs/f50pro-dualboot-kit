@@ -1,5 +1,5 @@
 #!/bin/sh /etc/rc.common
-# 设备状态上报：每 REPORT_INTERVAL 秒上报一次（默认 300）。
+# 设备状态上报：每 REPORT_INTERVAL 秒上报一次（默认 60）。
 # 未配置 cfgpull.conf 时脚本会安静待机，不影响其它服务。
 START=98
 STOP=10
