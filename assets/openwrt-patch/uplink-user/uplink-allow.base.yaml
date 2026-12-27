@@ -1,11 +1,7 @@
-# uplink-allow.base.yaml — 基线放行清单（role=allow：允许走专线）
-# 刷机时落盘兜底；后续由 admin 按客户下发 uplink-allow 资产覆盖。
-#
-# 用法：mihomo rule-provider（behavior: domain，payload 格式）
-# 规则命中顺序见 PLAN-access-rules.md §11：RULE-SET → GEOSITE,geolocation-!cn → GEOIP,!CN → MATCH,DIRECT
-#
-# 这里只放"最常用、最不该被漏掉"的一小撮；广度由 GeoSite.dat 兜底，
-# 精准清单由 admin 的 rule_sets 渲染后下发（日更）。
+# uplink-allow.base.yaml — 首次配网使用的专线域名清单，后续由服务端同步更新。
+# Mihomo 按顺序匹配已有的规则集，首次命中即结束。
+# deny 域名和 CIDR 走 wan，allow 域名和 CIDR 走专线。每组先匹配域名。
+# 未命中时依次检查 GEOSITE,geolocation-!cn（地理库就绪时）、GEOIP,!CN，最后用 MATCH,wan 直连。
 payload:
   - '+.google.com'
   - '+.googleapis.com'
