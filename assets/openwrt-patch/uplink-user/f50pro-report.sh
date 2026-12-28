@@ -112,7 +112,8 @@ do_report() {
     _ver="$(conf_get F50PRO_CLIENT_VERSION)"
 
     _remote=''
-    if [ "${1:-}" != confirm ] && [ "$(conf_get REPORT_DIAGNOSTICS)" = 1 ] && [ -x /usr/libexec/f50diag ] && [ -r /proc/sys/kernel/random/boot_id ]; then
+    # Omitting the boot ID on a confirmation would signal that diagnostics were disabled.
+    if [ "$(conf_get REPORT_DIAGNOSTICS)" = 1 ] && [ -x /usr/libexec/f50diag ] && [ -r /proc/sys/kernel/random/boot_id ]; then
         _remote=',"remote_boot":"'"$(cat /proc/sys/kernel/random/boot_id)"'"'
     fi
     cat > "$_tmp" <<EOF
