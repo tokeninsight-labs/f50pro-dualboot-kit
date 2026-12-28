@@ -887,7 +887,7 @@ def test_cfgpull_fetch_signs_path_and_verifies(tmp_path: Path) -> None:
     (sandbox["cfg"] / "device.key").write_text(key_hex + "\n")
     (sandbox["cfg"] / "pubkey.usign").write_text("fake-pub\n")
     (sandbox["cfg"] / "cfgpull.conf").write_text(
-        "CFGPULL_URL=https://admin.example.com\nCFGPULL_DEVICE_ID=645R4678\n")
+        "CFGPULL_URL=https://admin.example.com\nCFGPULL_DEVICE_ID=SIM00001\n")
 
     # 桩 curl：按 URL 写 payload/sig，并把参数记到日志
     curl = sandbox["bin"] / "curl"
@@ -937,7 +937,7 @@ def test_report_sends_status_without_credentials(tmp_path: Path) -> None:
     key_hex = "00112233445566778899aabbccddeeff" * 2
     (cfg / "device.key").write_text(key_hex + "\n")
     (cfg / "cfgpull.conf").write_text(
-        "CFGPULL_URL=https://admin.example.com\nCFGPULL_DEVICE_ID=645R4678\nF50PRO_CLIENT_VERSION=9.9.9\n")
+        "CFGPULL_URL=https://admin.example.com\nCFGPULL_DEVICE_ID=SIM00001\nF50PRO_CLIENT_VERSION=9.9.9\n")
     (cfg / "config.env").write_text("UPLINK_FEATURE_ALLOWED=1\n")
     (cfg / ".config.sha256").write_text("a" * 64 + "\n")
     (cfg / "exits.json").write_text(json.dumps({"exits": CFGPULL_PAYLOAD["exits"], "selected": "jp-02"}))
@@ -1000,7 +1000,7 @@ def test_report_sends_status_without_credentials(tmp_path: Path) -> None:
 
     # 签名覆盖 /v1/device/<id>/status
     log = (tmp_path / "curl.log").read_text()
-    assert "/v1/device/645R4678/status" in log
+    assert "/v1/device/SIM00001/status" in log
     parts = log.split()
     device = parts[parts.index("X-F50-Device:") + 1]
     ts = parts[parts.index("X-F50-Ts:") + 1]
