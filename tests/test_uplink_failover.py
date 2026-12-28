@@ -220,6 +220,25 @@ def test_report_failover_checks_reply_and_acks_changed_config(origins):
     assert (cfg / 'config_version').read_text().strip() == '3'
 
 
+def test_confirmation_preserves_reported_boot_without_acting_on_tasks(origins):
+    run, cfg, failures, _, bodies = origins
+    report = cfg.parent / 'bin' / 'f50pro-report.sh'
+    boot = cfg / 'boot-id'
+    boot.write_text('test-boot\n')
+    diag = cfg / 'diag'
+    diag.write_text('#!/bin/sh\necho invoked > "$F50PRO_UPLINK_CFG_DIR/invoked"\n')
+    diag.chmod(0o755)
+    report.write_text(report.read_text().replace('/usr/libexec/f50diag', str(diag))
+                      .replace('/proc/sys/kernel/random/boot_id', str(boot)))
+    with (cfg / 'cfgpull.conf').open('a') as f:
+        f.write('REPORT_DIAGNOSTICS=1\n')
+    failures.update({(0, CFG): 503, (1, POST): b'{"ok":true,"remote":{}}'})
+    run()
+    assert run('once') == [(1, POST)]
+    assert [body['remote_boot'] for body in bodies] == ['test-boot', 'test-boot']
+    assert not (cfg / 'invoked').exists()
+
+
 def test_no_rotation_on_auth_or_integrity_failures(origins):
     run, cfg, failures, payload, _ = origins
     for code in (400, 401, 403, 404, 429, 500):
