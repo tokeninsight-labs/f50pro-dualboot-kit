@@ -1211,6 +1211,49 @@ def _ensure_l2tp_deps(ssh, sftp, *, pkg_dir: Path | None = None) -> dict[str, An
     return {"installed": True, "packages": [f.name for f in files], "source": str(d)}
 
 
+STRONGSWAN_DEP_PROBE = (
+    "ok=1; "
+    "command -v swanctl >/dev/null 2>&1 || ok=0; "
+    "test -x /etc/init.d/swanctl || ok=0; "
+    "test -x /usr/lib/ipsec/charon || ok=0; "
+    "echo STRONGSWAN_DEPS_OK=$ok"
+)
+
+
+def _strongswan_deps_present(ssh) -> bool:
+    _, out, _ = ssh_run(ssh, STRONGSWAN_DEP_PROBE, check=False, timeout=20)
+    return "STRONGSWAN_DEPS_OK=1" in (out or "")
+
+
+def _ensure_strongswan_deps(ssh, sftp, *, pkg_dir: Path | None = None) -> dict[str, Any]:
+    """Install the offline strongSwan bundle when it is available."""
+    if _strongswan_deps_present(ssh):
+        return {"installed": False, "already_present": True}
+    if pkg_dir is None:
+        return {"installed": False, "skipped": "no_strongswan_pkg_dir"}
+    d = Path(pkg_dir) / "strongswan"
+    files = sorted(d.glob("*.apk"))
+    if not files:
+        return {"installed": False, "skipped": "no_strongswan_pkg_dir"}
+    remote_paths: list[str] = []
+    for f in files:
+        data = f.read_bytes()
+        if not data:
+            raise ValueError(f"empty package file: {f}")
+        remote = f"/tmp/{f.name}"
+        sftp_put_bytes(sftp, data, remote, mode=0o644)
+        remote_paths.append(remote)
+    ssh_run(
+        ssh,
+        "cd / && apk extract --allow-untrusted " + " ".join(_shq(p) for p in remote_paths)
+        + " >/dev/null && rm -f " + " ".join(_shq(p) for p in remote_paths),
+        timeout=120,
+    )
+    if not _strongswan_deps_present(ssh):
+        raise RuntimeError("strongSwan dependencies still missing after apk extract (swanctl / charon)")
+    return {"installed": True, "packages": [f.name for f in files], "source": str(d)}
+
+
 def _ensure_http_split_ports(ssh, sftp, *, user_page_root: str, admin_port: int) -> dict[str, Any]:
     """Serve the user page on :80 (root) and the admin UI on its own port, with separate document roots.
 
@@ -3642,6 +3685,8 @@ def provision_openwrt(
 
         # L2TP outer layer needs xl2tpd + pppol2tp.so; install from local .apk when not present.
         l2tp_res = _ensure_l2tp_deps(ssh_final, sftp_final, pkg_dir=l2tp_pkg_dir)
+        # IPsec is enabled by the delivered uplink profile, so install its offline bundle too.
+        strongswan_res = _ensure_strongswan_deps(ssh_final, sftp_final, pkg_dir=l2tp_pkg_dir)
 
         cfgpull_res = _ensure_cfgpull_setup(
             ssh_final,
@@ -3685,6 +3730,7 @@ def provision_openwrt(
         "uplink_user": uplink_res,
         "http_split": http_res,
         "l2tp_deps": l2tp_res,
+        "strongswan_deps": strongswan_res,
         "cfgpull": cfgpull_res,
         "wifi_repeater": repeater_res,
         "openwrt_updater": updater_res,

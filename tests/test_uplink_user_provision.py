@@ -242,6 +242,37 @@ def test_l2tp_deps_missing_files_raise(monkeypatch: pytest.MonkeyPatch, tmp_path
         po._ensure_l2tp_deps(object(), object(), pkg_dir=tmp_path)
 
 
+def test_strongswan_deps_install_from_bundle(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    bundle = tmp_path / "strongswan"
+    bundle.mkdir()
+    (bundle / "strongswan-swanctl-test.apk").write_bytes(b"PKG-SWANCTL")
+    (bundle / "strongswan-charon-test.apk").write_bytes(b"PKG-CHARON")
+    state = {"present": False}
+    calls: list[str] = []
+    put: list[str] = []
+
+    def _ssh_run(_c, cmd, **_k):
+        calls.append(cmd)
+        if "STRONGSWAN_DEPS_OK" in cmd:
+            return 0, f"STRONGSWAN_DEPS_OK={1 if state['present'] else 0}\n", ""
+        if "apk extract" in cmd:
+            state["present"] = True
+        return 0, "", ""
+
+    monkeypatch.setattr(po, "ssh_run", _ssh_run)
+    monkeypatch.setattr(po, "sftp_put_bytes", lambda _s, _data, remote, **_k: put.append(remote))
+    res = po._ensure_strongswan_deps(object(), object(), pkg_dir=tmp_path)
+    assert res["installed"] is True
+    assert set(put) == {"/tmp/strongswan-swanctl-test.apk", "/tmp/strongswan-charon-test.apk"}
+    assert "--allow-untrusted" in next(c for c in calls if "apk extract" in c)
+
+
+def test_strongswan_deps_skips_without_bundle(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(po, "ssh_run", lambda *_a, **_k: (0, "STRONGSWAN_DEPS_OK=0\n", ""))
+    res = po._ensure_strongswan_deps(object(), object(), pkg_dir=tmp_path)
+    assert res == {"installed": False, "skipped": "no_strongswan_pkg_dir"}
+
+
 # ---------------------------------------------------------------- cfgpull 接线（device.key/conf/基线）
 def test_cfgpull_setup_skips_without_url_or_device(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(po, "ssh_run", lambda *_a, **_k: (0, "", ""))
