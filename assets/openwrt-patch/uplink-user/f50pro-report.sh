@@ -13,15 +13,16 @@
 #
 # 复用 cfgpull 的连接配置（/etc/f50pro/uplink/cfgpull.conf）：
 #   CFGPULL_URL=https://admin.example.com
-#   CFGPULL_DEVICE_ID=645R4678
+#   CFGPULL_DEVICE_ID=SIM00001
 #   REPORT_INTERVAL=60
 #   CFGPULL_INSECURE=0            # 仅调试
 #
-# 依赖：openssl（HMAC）、jsonfilter、curl/uclient-fetch/wget 任一。
+# 依赖：openssl（HMAC）、jsonfilter、多入口使用 curl 和 flock。
 set -u
 
 CFG_DIR="${F50PRO_UPLINK_CFG_DIR:-/etc/f50pro/uplink}"
-STATE_DIR="${F50PRO_UPLINK_STATE_DIR:-/tmp/run}"
+# shellcheck source=f50pro-sync.sh
+. "$(dirname "$0")/f50pro-sync.sh"
 CONF="$CFG_DIR/cfgpull.conf"
 KEY_FILE="$CFG_DIR/device.key"
 CONFIG_FILE="$CFG_DIR/config.env"
@@ -31,11 +32,6 @@ LOGGER="${F50PRO_UPLINK_LOGGER:-logger}"
 
 log() { "$LOGGER" -t f50pro-report "$*" 2>/dev/null || true; }
 have() { command -v "$1" >/dev/null 2>&1; }
-
-conf_get() {
-    [ -r "$CONF" ] || return 0
-    ( . "$CONF" >/dev/null 2>&1; eval "printf '%s' \"\${$1:-}\"" ) 2>/dev/null || true
-}
 
 cfg() {   # 读 config.env 里的变量
     _key="$1"; _def="${2:-}"
@@ -50,11 +46,6 @@ json_esc() {
     printf '%s' "$1" | tr '\n\r' '  ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/	/ /g'
 }
 
-hmac_hex() {   # hmac_hex <hexkey> <data>
-    printf '%s' "$2" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$1" -binary 2>/dev/null \
-        | od -An -v -tx1 | tr -d ' \n'
-}
-
 file_mtime() {
     [ -r "$1" ] || { printf '0'; return 0; }
     _m="$(stat -c %Y "$1" 2>/dev/null || true)"
@@ -63,49 +54,15 @@ file_mtime() {
     printf '%s' "$_m"
 }
 
-post_json() {   # post_json <url> <file> <device> <ts> <sig>
-    local _purl _pfile _pdev _pts _psig _pins
-    _purl="$1"; _pfile="$2"; _pdev="$3"; _pts="$4"; _psig="$5"
-    if have curl; then
-        _pins=""
-        [ "$(conf_get CFGPULL_INSECURE)" = "1" ] && _pins="-k"
-        # shellcheck disable=SC2086
-        curl -fsS --max-time 20 $_pins -X POST \
-            -H "Content-Type: application/json" \
-            -H "X-F50-Device: $_pdev" -H "X-F50-Ts: $_pts" -H "X-F50-Sig: $_psig" \
-            --data-binary "@$_pfile" "$_purl"
-        return $?
-    fi
-    if have uclient-fetch; then
-        _pins=""
-        [ "$(conf_get CFGPULL_INSECURE)" = "1" ] && _pins="--no-check-certificate"
-        # shellcheck disable=SC2086
-        uclient-fetch -q $_pins -O - \
-            --header "Content-Type: application/json" \
-            --header "X-F50-Device: $_pdev" --header "X-F50-Ts: $_pts" --header "X-F50-Sig: $_psig" \
-            --post-data "$(cat "$_pfile")" "$_purl"
-        return $?
-    fi
-    if have wget; then
-        _pins=""
-        [ "$(conf_get CFGPULL_INSECURE)" = "1" ] && _pins="--no-check-certificate"
-        # shellcheck disable=SC2086
-        wget -q $_pins -O - \
-            --header="Content-Type: application/json" \
-            --header="X-F50-Device: $_pdev" --header="X-F50-Ts: $_pts" --header="X-F50-Sig: $_psig" \
-            --post-data="$(cat "$_pfile")" "$_purl"
-        return $?
-    fi
-    log "missing_dependency:curl|uclient-fetch|wget"
-    return 1
-}
-
 do_report() {
-    _base="$(conf_get CFGPULL_URL)"
-    _dev="$(conf_get CFGPULL_DEVICE_ID)"
-    if [ -z "$_base" ] || [ -z "$_dev" ]; then
-        log "not_configured"
-        return 0
+    local rc=0
+    sync_start || { log invalid_sync_settings; return 1; }
+    [ -n "$_base" ] || { log not_configured; return 0; }
+    if [ "${1:-}" = confirm ]; then
+        origin_known "$2" || return 1
+        _base=$2
+    elif [ "$(date +%s)" -lt "$_retry_at" ]; then
+        return 1
     fi
     [ -r "$KEY_FILE" ] || { log "device_key_missing"; return 1; }
     have openssl || { log "missing_dependency:openssl"; return 1; }
@@ -155,7 +112,7 @@ do_report() {
     _ver="$(conf_get F50PRO_CLIENT_VERSION)"
 
     _remote=''
-    if [ "$(conf_get REPORT_DIAGNOSTICS)" = 1 ] && [ -x /usr/libexec/f50diag ] && [ -r /proc/sys/kernel/random/boot_id ]; then
+    if [ "${1:-}" != confirm ] && [ "$(conf_get REPORT_DIAGNOSTICS)" = 1 ] && [ -x /usr/libexec/f50diag ] && [ -r /proc/sys/kernel/random/boot_id ]; then
         _remote=',"remote_boot":"'"$(cat /proc/sys/kernel/random/boot_id)"'"'
     fi
     cat > "$_tmp" <<EOF
@@ -163,13 +120,13 @@ do_report() {
 EOF
 
     _path="/v1/device/$_dev/status"
-    _ts="$(date +%s)"
-    _sig="$(hmac_hex "$_key" "$_dev
-$_ts
-$_path")"
     _reply="$(mktemp /tmp/f50pro-reply.XXXXXX)" || { rm -f "$_tmp"; return 1; }
-    if (ulimit -f 16 && post_json "${_base%/}$_path" "$_tmp" "$_dev" "$_ts" "$_sig") > "$_reply"; then
-        if [ -n "$_remote" ] && grep -q '"remote"' "$_reply"; then
+    (ulimit -f 16 && sync_request "$_path" "$_reply" status "$_tmp") || rc=$?
+    if [ "$rc" = 0 ] && [ "$_strict" = 1 ] && [ "$(jsonfilter -i "$_reply" -e '@.ok' 2>/dev/null)" != true ]; then
+        rc=1
+    fi
+    if [ "$rc" = 0 ]; then
+        if [ "${1:-}" != confirm ] && [ -n "$_remote" ] && grep -q '"remote"' "$_reply"; then
             {
                 /usr/libexec/f50diag "${_base%/}" "$_dev" "$(conf_get REPORT_DIAGNOSTICS_LAB)" <&3 >/dev/null 2>&1 &
             } 3< "$_reply"
@@ -183,12 +140,34 @@ $_path")"
     fi
     rm -f "$_tmp" "$_reply"
     log "report_failed"
-    return 1
+    return "$rc"
+}
+
+ack_if_changed() {
+    # Candidate validation already reported the previous state.
+    if [ "$_sha" != "$(cat "$CFG_DIR/.config.sha256" 2>/dev/null)" ] ||
+       [ "$_assets_sha" != "$(sha256sum "$CFG_DIR/assets.versions" 2>/dev/null | awk '{print $1}')" ]; then
+        do_report
+    fi
 }
 
 report_and_sync() {
-    local _version='' _digest=''
-    do_report sync || return 1
+    local _version='' _digest='' _reported_origin rc=0
+    do_report sync || rc=$?
+    if [ "$rc" != 0 ]; then
+        [ "$rc" = 75 ] && [ "$_origins" != "$_primary" ] && [ -x "$CFGPULL_BIN" ] || return 1
+        "$CFGPULL_BIN" recover "$_base" >/dev/null && ack_if_changed
+        return $?
+    fi
+    [ -n "$_base" ] || return 0
+    # Process a version hint only against the origin that issued it.
+    if [ "$_base" != "$_primary" ] && [ "$(date +%s)" -ge "$_probe_at" ] && [ -x "$CFGPULL_BIN" ]; then
+        _reported_origin=$_base
+        if "$CFGPULL_BIN" probe "$_base" >/dev/null; then
+            sync_start || return 1
+            if [ "$_base" != "$_reported_origin" ]; then ack_if_changed; return $?; fi
+        fi
+    fi
     case "$_version" in ''|0*|*[!0-9]*) return 0 ;; esac
     [ "${#_version}" -le 19 ] || return 0
     case "$_digest" in *[!0-9a-f]*) return 0 ;; esac
@@ -206,6 +185,7 @@ report_and_sync() {
 
 case "${1:-once}" in
     once|fetch|"") report_and_sync ;;
+    confirm) [ "$#" = 2 ] && do_report confirm "$2" ;;
     daemon)
         _interval="$(conf_get REPORT_INTERVAL)"
         case "$_interval" in ''|0*|*[!0-9]*) _interval=60 ;; esac

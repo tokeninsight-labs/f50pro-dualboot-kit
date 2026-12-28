@@ -19,17 +19,21 @@
 #
 # 配置：/etc/f50pro/uplink/cfgpull.conf（0600）
 #   CFGPULL_URL=https://admin.example.com
-#   CFGPULL_DEVICE_ID=645R4678
+#   CFGPULL_BACKUP_URL_1=https://backup.example.net
+#   CFGPULL_BACKUP_URL_2=https://backup.example.org
+#   CFGPULL_DEVICE_ID=SIM00001
 #   CFGPULL_INTERVAL=900
 #   CFGPULL_INSECURE=0            # 1 = 跳过 TLS 证书校验（仅调试）
 #   CFGPULL_ALLOW_UNSIGNED=0      # 1 = 无 usign/公钥时也写入（仅调试，默认拒绝）
 #
 # 依赖：jsonfilter（OpenWrt 自带）、openssl（计算 HMAC）、usign（验签）、
-#       curl / uclient-fetch / wget 任一（HTTP 客户端）。
+#       多入口需要 curl 和 flock，旧版单地址也可用 uclient-fetch 或 wget。
 set -u
 
 CFG_DIR="${F50PRO_UPLINK_CFG_DIR:-/etc/f50pro/uplink}"
-STATE_DIR="${F50PRO_UPLINK_STATE_DIR:-/tmp/run}"
+SYNC_DIR=$(dirname "$0")
+# shellcheck source=f50pro-sync.sh
+. "$SYNC_DIR/f50pro-sync.sh"
 CONF="$CFG_DIR/cfgpull.conf"
 KEY_FILE="$CFG_DIR/device.key"
 PUB_FILE="$CFG_DIR/pubkey.usign"
@@ -50,12 +54,9 @@ have() { command -v "$1" >/dev/null 2>&1; }
 mkdir -p "$STATE_DIR" "$CFG_DIR" 2>/dev/null || true
 
 state_write() {
+    # A background probe must not replace the current origin's sync result.
+    if [ "${mode:-}" = probe ] && [ "${_applying:-0}" = 0 ]; then log "probe:$2"; return 0; fi
     printf 'LAST=%s\nSTATUS=%s\nDETAIL=%s\n' "$(date +%s)" "$1" "${2:-}" > "$LOG_FILE" 2>/dev/null || true
-}
-
-conf_get() {
-    [ -r "$CONF" ] || return 0
-    ( . "$CONF" >/dev/null 2>&1; eval "printf '%s' \"\${$1:-}\"" ) 2>/dev/null || true
 }
 
 json_esc() {
@@ -65,54 +66,6 @@ json_esc() {
 # 单引号把值包成 config.env 里可安全 source 的形式
 sh_quote() {
     printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
-}
-
-hmac_hex() {   # hmac_hex <hexkey> <data>
-    printf '%s' "$2" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$1" -binary 2>/dev/null \
-        | od -An -v -tx1 | tr -d ' \n'
-}
-
-# ---------------------------------------------------------------- HTTP
-
-fetch_one() {   # fetch_one <url> <out> <device> <ts> <sig>
-    local _furl _fout _fdev _fts _fsig _fins _match
-    _furl="$1"; _fout="$2"; _fdev="$3"; _fts="$4"; _fsig="$5"
-    if have curl; then
-        _fins=""
-        [ "$(conf_get CFGPULL_INSECURE)" = "1" ] && _fins="-k"
-        # 只有配置请求传第六个参数，不把条件头带到签名、资产请求。
-        if [ "$#" = 6 ]; then
-            _match="$6"
-            set -- -D "$_tmp/headers" -w '%{http_code}'
-            [ -z "$_match" ] || set -- "$@" -H "If-None-Match: $_match"
-        else
-            set --
-        fi
-        curl -fsS --max-time 20 $_fins "$@" \
-            -H "X-F50-Device: $_fdev" -H "X-F50-Ts: $_fts" -H "X-F50-Sig: $_fsig" \
-            -o "$_fout" "$_furl"
-        return $?
-    fi
-    if have uclient-fetch; then
-        _fins=""
-        [ "$(conf_get CFGPULL_INSECURE)" = "1" ] && _fins="--no-check-certificate"
-        # shellcheck disable=SC2086
-        uclient-fetch -q $_fins -O "$_fout" \
-            --header "X-F50-Device: $_fdev" --header "X-F50-Ts: $_fts" --header "X-F50-Sig: $_fsig" \
-            "$_furl"
-        return $?
-    fi
-    if have wget; then
-        _fins=""
-        [ "$(conf_get CFGPULL_INSECURE)" = "1" ] && _fins="--no-check-certificate"
-        # shellcheck disable=SC2086
-        wget -q $_fins -O "$_fout" \
-            --header="X-F50-Device: $_fdev" --header="X-F50-Ts: $_fts" --header="X-F50-Sig: $_fsig" \
-            "$_furl"
-        return $?
-    fi
-    log "missing_dependency:curl|uclient-fetch|wget"
-    return 1
 }
 
 # ---------------------------------------------------------------- 渲染
@@ -251,21 +204,23 @@ asset_target() {   # asset_target <kind> <role> <name> → 设备侧落点
 }
 
 download_asset() {
-    _ts="$(date +%s)"
-    _sig="$(hmac_hex "$_key" "$_dev
-$_ts
-$_apath")"
-    if ! fetch_one "${_base%/}$_apath" "$_stage/asset.gz" "$_dev" "$_ts" "$_sig"; then
-        log "asset_fetch_failed:$_name"; return 1
-    fi
-    if ! $_gunzip "$_stage/asset.gz" > "$_stage/asset.raw" 2>/dev/null; then
+    case "$_apath" in
+        "/v1/device/$_dev/assets/$_name.gz"|"/assets/$_name.gz") ;;
+        *) log asset_path_invalid; return 1 ;;
+    esac
+    sync_request "$_apath" "$_tmp/asset.gz" || return $?
+    if ! $_gunzip "$_tmp/asset.gz" > "$_tmp/asset.raw" 2>/dev/null; then
         log "asset_gunzip_failed:$_name"; return 1
     fi
-    if [ "$(sha256sum "$_stage/asset.raw" | awk '{print $1}')" != "$_sha" ]; then
+    if [ "$(sha256sum "$_tmp/asset.raw" | awk '{print $1}')" != "$_sha" ]; then
         log "asset_sha_mismatch:$_name"; return 1
     fi
+    mv "$_tmp/asset.raw" "$_tmp/new/$_name"
+}
+
+install_asset() {
     [ -f "$_target" ] && cp -f "$_target" "$_target.prev" 2>/dev/null
-    if ! cp "$_stage/asset.raw" "$_target.tmp" || ! mv -f "$_target.tmp" "$_target"; then
+    if ! cp "$_tmp/new/$_name" "$_target.tmp" || ! mv -f "$_target.tmp" "$_target"; then
         rm -f "$_target.tmp"
         log "asset_apply_failed:$_name"; return 1
     fi
@@ -276,7 +231,8 @@ $_apath")"
 }
 
 # 只有显式清单可以撤销规则。旧版配置缺少 assets 时保持本地文件。
-sync_assets() {
+stage_assets() {
+    local rc
     _ap="$1"
     : > "$_tmp/checks" || return 1
     _list="$(jsonfilter -i "$_ap" -e '@.assets' 2>/dev/null)"
@@ -288,10 +244,9 @@ sync_assets() {
         *) return 1 ;;
     esac
     if have gunzip; then _gunzip="gunzip -c"; else _gunzip="gzip -dc"; fi
-    mkdir -p "$MIHOMO_DIR/ruleset" || return 1
-    _stage="$_tmp"
+    mkdir "$_tmp/new" && : > "$_tmp/targets" || return 1
     _roles=''
-    : > "$_stage/versions" || return 1
+    : > "$_tmp/versions" || return 1
     _jfa() { jsonfilter -i "$_ap" -e "@.assets[@.name='$_name'].$1" 2>/dev/null | head -1; }
     for _name in $_names; do
         case "$_name" in ''|.*|*[!A-Za-z0-9._-]*) log "asset_name_invalid"; return 1 ;; esac
@@ -306,8 +261,12 @@ sync_assets() {
         if [ "$_kind" = rule-provider ]; then
             case " $_roles " in *" $_role "*) log "asset_role_conflict:$_role"; return 1 ;; esac
             _roles="$_roles $_role"
+        else
+            _role=-
         fi
-        [ -n "$_apath" ] && [ -n "$_rev" ] && [ -n "$_sha" ] || return 1
+        case "$_rev" in ''|0*|*[!0-9]*) return 1 ;; esac
+        case "$_sha" in ''|*[!0-9a-f]*) return 1 ;; esac
+        [ -n "$_apath" ] && [ "${#_sha}" = 64 ] || return 1
         # 按下发顺序记录实际文件版本。下载失败保留仍可用的旧版，下一轮重试。
         _old=''
         if [ -f "$_target" ] && [ -r "$AV_FILE" ]; then
@@ -315,17 +274,33 @@ sync_assets() {
             _old="$(awk -v n="$_name" -v h="$_actual" '$1==n && $3==h {print; exit}' "$AV_FILE")"
         fi
         _line="$_name $_rev $_sha"
-        if [ "$_old" != "$_line" ] && ! download_asset; then
-            _incomplete=1
-            [ -n "$_old" ] || continue
-            _line="$_old"
+        if [ "$_old" != "$_line" ]; then
+            download_asset || {
+                rc=$?
+                [ "$_strict" = 0 ] || return "$rc"
+                _incomplete=1
+                [ -n "$_old" ] || continue
+                _line="$_old"
+            }
         fi
+        printf '%s %s %s %s\n' "$_name" "$_kind" "$_role" "$_rev" >> "$_tmp/targets" || return 1
+        printf '%s\n' "$_line" >> "$_tmp/versions" || return 1
+        printf '%s  %s\n' "$_sha" "$_target" >> "$_tmp/checks" || return 1
+    done
+}
+
+# Finish all network operations before changing live files. A failed candidate
+# cannot leave behind half a ruleset or mix its downloads with the next one.
+install_assets() {
+    [ -n "$_list" ] || return 0
+    mkdir -p "$MIHOMO_DIR/ruleset" || return 1
+    while read -r _name _kind _role _rev; do
+        _target=$(asset_target "$_kind" "$_role" "$_name") || return 1
+        if [ -f "$_tmp/new/$_name" ]; then install_asset || return 1; fi
         if [ "$_kind" = rule-provider ] && [ ! -f "$_target.managed" ]; then
             : > "$_target.managed" || return 1
         fi
-        printf '%s\n' "$_line" >> "$_stage/versions" || return 1
-        printf '%s  %s\n' "$_sha" "$_target" >> "$_tmp/checks" || return 1
-    done
+    done < "$_tmp/targets"
     for _role in allow deny allow-ipcidr deny-ipcidr; do
         case " $_roles " in *" $_role "*) continue ;; esac
         _target="$(asset_target rule-provider "$_role" '')"
@@ -343,86 +318,139 @@ sync_assets() {
     if [ "$ASSETS_CHANGED" = 1 ]; then
         printf '%s\n' "$_asset_mode" > "$RELOAD_PENDING" || return 1
     fi
-    if ! cmp -s "$_stage/versions" "$AV_FILE"; then
-        cp "$_stage/versions" "$AV_FILE.tmp" && mv -f "$AV_FILE.tmp" "$AV_FILE" || return 1
+    if ! cmp -s "$_tmp/versions" "$AV_FILE"; then
+        cp "$_tmp/versions" "$AV_FILE.tmp" && mv -f "$AV_FILE.tmp" "$AV_FILE" || return 1
     fi
     return 0
 }
 
 # ---------------------------------------------------------------- 拉取
 
-# 定时检查与状态上报可能同时触发，后台服务不能继承锁。
+# 定时检查与状态上报可能同时触发，只有持锁的拉取器写入临时状态。
+save_origin() {
+    printf '%s %s %s %s %s %s %s\n' "$_stamp" "$_current" "$_since" "$_probe_at" "${_candidate:--}" "$_retry_at" "$_delay" > "$ORIGIN_STATE.tmp" &&
+        mv -f "$ORIGIN_STATE.tmp" "$ORIGIN_STATE"
+}
+
+jitter() {
+    od -An -N 2 -tu2 /dev/urandom 2>/dev/null | awk 'END {print $1 % 61}'
+}
+
 do_fetch() (
     if have flock; then
         exec 8>"$STATE_DIR/f50pro-cfgpull.lock" || return 1
         flock -n 8 || return 1
     fi
-    fetch_config 8>&-
+    fetch_config "$@" 8>&-
 )
 
 fetch_config() {
-    _base="$(conf_get CFGPULL_URL)"
-    _dev="$(conf_get CFGPULL_DEVICE_ID)"
-    if [ -z "$_base" ] || [ -z "$_dev" ]; then
-        log "not_configured"
-        return 0
+    local mode="${1:-fetch}" now origin rc _probe_only=0 _applying=0
+    sync_start || { state_write error invalid_sync_settings; return 1; }
+    [ -n "$_base" ] || { log not_configured; return 0; }
+    [ -r "$KEY_FILE" ] || { state_write error device_key_missing; return 1; }
+    _key=$(tr -d ' \t\r\n' < "$KEY_FILE") || return 1
+    case "$_key" in ''|*[!0-9a-fA-F]*) state_write error device_key_invalid; return 1 ;; esac
+    have openssl || { state_write error missing_dependency:openssl; return 1; }
+    now=$(date +%s)
+    [ "$now" -ge "$_retry_at" ] || return 1
+    if [ "$mode" = probe ] || [ "$mode" = recover ]; then
+        # An old report must not supersede a more recent switch.
+        [ "${2:-}" = "$_current" ] && [ "$_origins" != "$_primary" ] || return 1
     fi
-    [ -r "$KEY_FILE" ] || { state_write error "device_key_missing"; log "device_key_missing"; return 1; }
+    if [ "$mode" = probe ]; then
+        [ "$_current" != "$_primary" ] && [ "$now" -ge "$_probe_at" ] || return 0
+        _probe_at=$((now + 300))
+    elif [ "$mode" != recover ]; then
+        try_origin "$_current" || {
+            rc=$?
+            [ "$rc" = 75 ] && [ "$_origins" != "$_primary" ] || return 1
+            mode=recover
+        }
+        if [ "$mode" != recover ]; then
+            [ "$_origins" != "$_primary" ] || return 0
+            if [ "$_since" = 0 ] || [ "$_delay" != 0 ]; then
+                _since=$now; _retry_at=0; _delay=0
+                save_origin || return 1
+            fi
+            return 0
+        fi
+    fi
+    for origin in $_origins; do
+        if [ "$origin" = "$_current" ]; then
+            [ "$mode" != probe ] || break
+            continue
+        fi
+        _probe_only=0
+        if [ "$mode" = probe ] && { [ "$_candidate" != "$origin" ] || [ $((now - _since)) -lt 600 ]; }; then _probe_only=1; fi
+        rc=0
+        try_origin "$origin" || rc=$?
+        if [ "$rc" = 0 ]; then
+            if [ "$_probe_only" = 1 ]; then
+                _candidate=$origin
+            else
+                _current=$origin; _since=$now; _probe_at=$((now + 300)); _candidate=''; _retry_at=0; _delay=0
+                log 'origin_changed'
+            fi
+            save_origin
+            return $?
+        fi
+        if [ "$rc" != 75 ]; then
+            if [ "$mode" = probe ]; then _candidate=''; save_origin; fi
+            return 1
+        fi
+    done
+    _candidate=''
+    if [ "$mode" != probe ]; then
+        _delay=$((_delay * 3))
+        [ "$_delay" -ge 60 ] || _delay=60
+        [ "$_delay" -le 900 ] || _delay=900
+        _retry_at=$(($(date +%s) + _delay + $(jitter)))
+        state_write error origins_unavailable
+    fi
+    save_origin || return 1
+    return 1
+}
 
-    # 精简版 BusyBox tr 会把字符类名里的 a、c、e 也从十六进制串中删掉。
-    _key="$(tr -d ' \t\r\n' < "$KEY_FILE" 2>/dev/null)"
-    case "$_key" in
-        ""|*[!0-9a-fA-F]*) state_write error "device_key_invalid"; log "device_key_invalid"; return 1 ;;
-    esac
-    have openssl || { state_write error "missing_dependency:openssl"; log "missing_dependency:openssl"; return 1; }
+try_origin() {
+    local _base="$1" rc=0
+    _tmp=$(mktemp -d /tmp/f50pro-cfgpull.XXXXXX) || return 1
+    fetch_signed || rc=$?
+    rm -rf "$_tmp"
+    return "$rc"
+}
 
-    _ts="$(date +%s)"
-    _tmp="$(mktemp -d /tmp/f50pro-cfgpull.XXXXXX 2>/dev/null)" || return 1
+fetch_signed() {
+    local rc
     _json_path="/v1/device/$_dev/uplink.json"
-    _sig_path="/v1/device/$_dev/uplink.json.sig"
-
     _etag=''
-    if have curl && cache_valid; then
+    if [ "$_base" = "$_current" ] && { [ "$_primary" = "$_origins" ] || [ "$_since" != 0 ]; } && have curl && cache_valid; then
         _etag="$(head -1 "$ETAG_FILE")"
         [ "$_etag" = "\"$(cut -c1-32 "$CFG_DIR/.config.sha256")\"" ] || _etag=''
     fi
-    _sig="$(hmac_hex "$_key" "$_dev
-$_ts
-$_json_path")"
-    if ! _code="$(fetch_one "${_base%/}$_json_path" "$_tmp/payload" "$_dev" "$_ts" "$_sig" "$_etag")"; then
-        rm -rf "$_tmp"; state_write error "fetch_failed"; log "fetch_failed:config"; return 1
-    fi
-    if [ "$_code" = 304 ] && [ -n "$_etag" ]; then
-        rm -rf "$_tmp"; state_write ok "not_modified assets_changed=0"; return 0
-    fi
-    # uclient-fetch / wget 无统一状态码输出，沿用完整下载和验签。
-    if { [ -n "$_code" ] && [ "$_code" != 200 ]; } || [ ! -s "$_tmp/payload" ]; then
-        rm -rf "$_tmp"; state_write error "bad_config_response"; return 1
-    fi
-    _sig="$(hmac_hex "$_key" "$_dev
-$_ts
-$_sig_path")"
-    if ! fetch_one "${_base%/}$_sig_path" "$_tmp/sig" "$_dev" "$_ts" "$_sig"; then
-        rm -rf "$_tmp"; state_write error "fetch_failed"; log "fetch_failed:sig"; return 1
-    fi
+    sync_request "$_json_path" "$_tmp/payload" config "$_etag" || {
+        rc=$?; state_write error fetch_failed; log fetch_failed:config; return "$rc"
+    }
+    if [ "$_code" = 304 ]; then state_write ok 'not_modified assets_changed=0'; return 0; fi
+    [ -s "$_tmp/payload" ] || { state_write error bad_config_response; return 1; }
+    sync_request "$_json_path.sig" "$_tmp/sig" || {
+        rc=$?; state_write error fetch_failed; log fetch_failed:sig; return "$rc"
+    }
 
     # 验签：默认失败即拒绝；没有公钥/工具时也拒绝（除非显式允许调试）
     _verified=0
     if have usign && [ -r "$PUB_FILE" ]; then
         if ! usign -V -q -p "$PUB_FILE" -x "$_tmp/sig" -m "$_tmp/payload" >/dev/null 2>&1; then
-            rm -rf "$_tmp"; state_write error "signature_invalid"; log "signature_invalid"; return 1
+            state_write error "signature_invalid"; log "signature_invalid"; return 1
         fi
         _verified=1
     elif [ "$(conf_get CFGPULL_ALLOW_UNSIGNED)" = "1" ]; then
         log "warning:unsigned_allowed"
     else
-        rm -rf "$_tmp"; state_write error "signature_unavailable"; log "signature_unavailable"; return 1
+        state_write error "signature_unavailable"; log "signature_unavailable"; return 1
     fi
 
     apply_payload
-    _rc=$?
-    rm -rf "$_tmp"
-    return "$_rc"
 }
 
 apply_payload() {
@@ -438,7 +466,29 @@ apply_payload() {
     case "$_version" in 0*|*[!0-9]*) state_write error invalid_version; return 1 ;; esac
     _sha_config="$(sha256sum "$_tmp/payload")" || return 1
     _sha_config="${_sha_config%% *}"
+    if [ "$_strict" = 1 ]; then
+        local old old_sha rc
+        old=$(cat "$VERSION_FILE" 2>/dev/null)
+        old_sha=$(cat "$CFG_DIR/.config.sha256" 2>/dev/null)
+        case "$old" in 0*|*[!0-9]*) state_write error invalid_local_version; return 1 ;; esac
+        if [ "$_device_id" != "$_dev" ] || [ -z "$_version" ] || [ "${#_version}" -gt 18 ] ||
+           [ "$_version" -lt "${old:-0}" ] ||
+           { [ "$_version" = "$old" ] && [ -n "$old_sha" ] && [ "$old_sha" != "$_sha_config" ]; }; then
+            state_write error inconsistent_config; return 1
+        fi
+        [ "$_probe_only" != 1 ] || return 0
+    fi
+    _incomplete=0
+    stage_assets "$_tmp/payload" || {
+        rc=$?; state_write error assets_sync_failed; return "$rc"
+    }
+    if [ "$_base" != "$_current" ]; then
+        sh "$SYNC_DIR/f50pro-report.sh" confirm "$_base" || {
+            rc=$?; state_write error origin_report_failed; return "$rc"
+        }
+    fi
     # 开始变更前使上次的条件请求失效，中途断电或部分下载失败也能恢复。
+    _applying=1
     rm -f "$ETAG_FILE" || return 1
     _rendered=0
     if [ ! -f "$CFG_DIR/enabled" ] || [ "$(cat "$VERSION_FILE" 2>/dev/null)" != "$_version" ] ||
@@ -455,8 +505,7 @@ apply_payload() {
         ASSETS_CHANGED=1
         [ "$(cat "$RELOAD_PENDING")" = geodata ] && _asset_mode=geodata
     fi
-    _incomplete=0
-    if ! sync_assets "$_tmp/payload"; then
+    if ! install_assets; then
         rm -f "$CFG_DIR/.config.sha256"
         state_write error assets_sync_failed; return 1
     fi
@@ -482,8 +531,8 @@ apply_payload() {
 case "${1:-fetch}" in
     render)
         [ -n "${2:-}" ] || { echo "用法：$0 render <payload.json>" >&2; exit 2; }
-        render_payload "$2" && { echo '{"ok":1,"rendered":true}'; } \
-            || { echo '{"ok":0,"error":"render_failed"}'; exit 1; }
+        if render_payload "$2"; then echo '{"ok":1,"rendered":true}'
+        else echo '{"ok":0,"error":"render_failed"}'; exit 1; fi
         ;;
     daemon)
         _interval="$(conf_get CFGPULL_INTERVAL)"
@@ -493,17 +542,20 @@ case "${1:-fetch}" in
             if do_fetch; then
                 _delay="$_interval"
                 _backoff=60
+            elif sync_start && [ -n "$_base" ] && [ "$_retry_at" -gt "$(date +%s)" ]; then
+                # 全部入口失联时复用共享的退避时间，避免再叠加一次等待。
+                sleep "$((_retry_at - $(date +%s)))" || sleep 1
+                continue
             else
                 _delay="$_backoff"
                 _backoff=$((_backoff * 3))
                 [ "$_backoff" -gt 900 ] && _backoff=900
             fi
-            _jitter="${RANDOM:-0}"
-            sleep "$((_delay + _jitter % 61))" 2>/dev/null || sleep "$_delay"
+            sleep "$((_delay + $(jitter)))" 2>/dev/null || sleep "$_delay"
         done
         ;;
-    fetch|"")
-        if do_fetch; then
+    fetch|recover|probe|"")
+        if do_fetch "$@"; then
             echo '{"ok":1}'
         else
             echo '{"ok":0,"error":"fetch_failed"}'

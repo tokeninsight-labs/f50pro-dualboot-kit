@@ -279,6 +279,22 @@ def test_cfgpull_setup_writes_conf_and_key(monkeypatch: pytest.MonkeyPatch, tmp_
     assert puts["/etc/f50pro/uplink/device.key"].decode().strip() == "a" * 64
 
 
+def test_cfgpull_origins():
+    primary = 'https://one.example.test'
+    conf = po.cfgpull_conf('SIM-1', primary, ('https://ONE.example.test:443', primary)).decode()
+    assert conf.splitlines()[:3] == [f"{name}='{primary}'" for name in (
+        'CFGPULL_URL', 'CFGPULL_BACKUP_URL_1', 'CFGPULL_BACKUP_URL_2')]
+    assert 'BACKUP' not in po.cfgpull_conf('SIM-1', primary).decode()
+    for value in ('', 'http://two.test', 'https://u:p@host', 'https://host/v1', 'https://host:65536',
+                  'https://a..b', 'https://-host', 'https://host?x', 'https://host#x', 'https://host\nx=1'):
+        with pytest.raises(ValueError):
+            po.cfgpull_conf('sim', primary, (value,))
+    for code, url, backups in [('', primary, (primary,)), ('sim', '', (primary,)),
+                               ('sim', primary, (primary,) * 3), ('../sim', primary, ())]:
+        with pytest.raises(ValueError):
+            po.cfgpull_conf(code, url, backups)
+
+
 def test_cfgpull_rejects_raw_public_key_before_writes(tmp_path: Path) -> None:
     public = tmp_path / "public"
     public.write_bytes(base64.b64encode(bytes(32)))
@@ -330,7 +346,11 @@ def test_provision_cli_forwards_cfgpull_options(monkeypatch: pytest.MonkeyPatch,
     argv = ["provision-openwrt", "--profile", "3-dual-full", "--plan", str(tmp_path / "plan")]
     for name, value in options.items():
         argv.extend(["--" + name.replace("_", "-"), str(value)])
+    backups = ('https://backup.example.test', 'https://secondary.example.test')
+    for url in backups:
+        argv.extend(['--cfg-backup-url', url])
     assert kit.main(argv) == 0
+    assert passed['cfg_backup_urls'] == backups
     assert {name: passed[name] for name in options} == options
 
 

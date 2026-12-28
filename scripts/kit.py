@@ -1221,6 +1221,7 @@ def main(argv: list[str] | None = None) -> int:
             admin_http_port=getattr(args, "admin_http_port", None),
             device_code=args.device_code,
             cfg_url=args.cfg_url,
+            cfg_backup_urls=tuple(args.cfg_backup_url),
             cfg_device_key_file=args.cfg_device_key_file,
             cfg_pubkey_file=args.cfg_pubkey_file,
             cfg_interval=args.cfg_interval,
