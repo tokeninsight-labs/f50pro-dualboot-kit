@@ -369,7 +369,8 @@ fetch_config() {
     fi
     [ -r "$KEY_FILE" ] || { state_write error "device_key_missing"; log "device_key_missing"; return 1; }
 
-    _key="$(tr -d '[:space:]' < "$KEY_FILE" 2>/dev/null)"
+    # 精简版 BusyBox tr 会把字符类名里的 a、c、e 也从十六进制串中删掉。
+    _key="$(tr -d ' \t\r\n' < "$KEY_FILE" 2>/dev/null)"
     case "$_key" in
         ""|*[!0-9a-fA-F]*) state_write error "device_key_invalid"; log "device_key_invalid"; return 1 ;;
     esac
