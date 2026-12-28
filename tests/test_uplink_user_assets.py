@@ -807,7 +807,7 @@ def test_cfgpull_rejects_sha_mismatch(tmp_path: Path) -> None:
     raw = b"payload:\n  - '+.bad.example'\n"
     payload = _asset_payload([{
         "name": "uplink-deny", "kind": "rule-provider", "role": "deny", "rev": 3,
-        "sha256": "deadbeef", "size_gz": 0, "size_raw": len(raw), "path": "/assets/uplink-deny.gz",
+        "sha256": "deadbeef" * 8, "size_gz": 0, "size_raw": len(raw), "path": "/assets/uplink-deny.gz",
     }])
     base, _ = _serve_assets(payload, {"uplink-deny": (3, raw)})
     sandbox = _cfgpull_sandbox(tmp_path, payload)
@@ -900,6 +900,7 @@ def test_cfgpull_fetch_signs_path_and_verifies(tmp_path: Path) -> None:
         '  *.sig) printf "c2ln\n" > "$out" ;;\n'
         '  *) cp "' + str(sandbox["payload"]) + '" "$out" ;;\n'
         'esac\n'
+        'printf 200\n'
     )
     curl.chmod(0o755)
     usign = sandbox["bin"] / "usign"
@@ -961,12 +962,13 @@ def test_report_sends_status_without_credentials(tmp_path: Path) -> None:
         'while [ $# -gt 0 ]; do\n'
         '  case "$1" in\n'
         '    --data-binary) shift; case "$1" in @*) body="$(cat "${1#@}")" ;; *) body="$1" ;; esac ;;\n'
+        '    -o) shift; out="$1" ;;\n'
         '    -H|--max-time|-X) shift ;;\n'
         '  esac\n'
         '  last="$1"; shift\n'
         'done\n'
         'printf "%s" "$body" > "' + str(capture) + '"\n'
-        'printf "{}"\n'
+        'printf "{}" > "$out"; printf 200\n'
     )
     curl.chmod(0o755)
 
@@ -1030,6 +1032,7 @@ def test_report_triggers_signed_fetch_and_acknowledges_once(tmp_path: Path) -> N
         flock.chmod(0o755)
     pull = box["bin"] / "pull"
     shutil.copy(CFGPULL_SH, pull)
+    shutil.copy(ASSET_DIR / 'f50pro-sync.sh', box['bin'])
     pull.chmod(0o755)
     usign = box["bin"] / "usign"
     usign.write_text("#!/bin/sh\nexit 1\n")
@@ -1312,7 +1315,7 @@ def test_cfgpull_daemon_backoff_and_reset(tmp_path: Path) -> None:
     '''
     env = dict(os.environ, PULL_SCRIPT=str(CFGPULL_SH), F50PRO_UPLINK_CFG_DIR=str(sandbox["cfg"]),
                F50PRO_UPLINK_STATE_DIR=str(sandbox["state"]), F50PRO_UPLINK_LOGGER="true")
-    r = subprocess.run(["sh", "-c", script, "sh", "daemon"], env=env, text=True,
+    r = subprocess.run(["sh", "-c", script, str(CFGPULL_SH), "daemon"], env=env, text=True,
                        timeout=10, capture_output=True, check=True)
     delays = list(map(int, r.stdout.splitlines()))
     expected = [60, 180, 540, 900, 900, 900, 60]

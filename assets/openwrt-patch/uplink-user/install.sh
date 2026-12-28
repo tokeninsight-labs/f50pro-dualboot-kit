@@ -48,6 +48,7 @@ run chmod 600 /etc/f50pro/uplink/config.env 2>/dev/null || true
 say "2/6 安装状态机、连接器与配置拉取器"
 run install -m 0755 "$SRC_DIR/f50pro-uplink.sh" /usr/libexec/f50pro-uplink.sh
 run install -m 0755 "$SRC_DIR/f50pro-uplink-connector.sh" /usr/libexec/f50pro-uplink-connector.sh
+run install -m 0755 "$SRC_DIR/f50pro-sync.sh" /usr/libexec/f50pro-sync.sh
 run install -m 0755 "$SRC_DIR/f50pro-cfgpull.sh" /usr/libexec/f50pro-cfgpull.sh
 run install -m 0755 "$SRC_DIR/f50pro-report.sh" /usr/libexec/f50pro-report.sh
 

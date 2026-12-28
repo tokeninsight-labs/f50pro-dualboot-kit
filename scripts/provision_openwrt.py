@@ -1046,12 +1046,34 @@ def _read_cfgpull_keys(device_key_file: Path | None, pubkey_file: Path | None) -
     return key, public
 
 
+def cfgpull_conf(device_code: str, url: str, backups: tuple[str, ...] = (), interval: int | None = None) -> bytes:
+    """Render the same connection settings for first install and later enrollment."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", device_code or ""):
+        raise ValueError("invalid configuration device ID")
+    if len(backups) > 2:
+        raise ValueError("at most two backup origins are supported")
+    lines = []
+    for i, value in enumerate((url, *backups)):
+        origin = re.fullmatch(r"https://([a-zA-Z0-9.-]+)(?::([1-9][0-9]{0,4}))?", value or "")
+        if (not origin or int(origin[2] or 443) > 65535 or len(origin[1]) > 253 or
+                any(not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                    for label in origin[1].split("."))):
+            raise ValueError("expected an HTTPS origin without credentials, path, query or fragment")
+        name = "CFGPULL_URL" if i == 0 else f"CFGPULL_BACKUP_URL_{i}"
+        lines.append(f"{name}={_shq(value.lower().removesuffix(':443'))}\n")
+    lines.extend((f"CFGPULL_DEVICE_ID={_shq(device_code)}\n",
+                  f"CFGPULL_INTERVAL={int(interval or UPSTREAM_FLOW_DEFAULTS['cfg_interval'])}\n",
+                  "CFGPULL_INSECURE=0\nCFGPULL_ALLOW_UNSIGNED=0\n"))
+    return "".join(lines).encode("ascii")
+
+
 def _ensure_cfgpull_setup(
     ssh,
     sftp,
     *,
     device_code: str | None = None,
     cfg_url: str | None = None,
+    cfg_backup_urls: tuple[str, ...] = (),
     device_key_file: Path | None = None,
     pubkey_file: Path | None = None,
     interval: int | None = None,
@@ -1062,28 +1084,24 @@ def _ensure_cfgpull_setup(
     res: dict[str, Any] = {"installed": False, "skipped": []}
 
     # 一个参数都没给 → 什么都不做（不碰设备），避免在无关场景里产生副作用
-    if not any((device_code, cfg_url, device_key_file, pubkey_file, geodata_dir, base_whitelist_file)):
+    if not any((device_code, cfg_url, cfg_backup_urls, device_key_file, pubkey_file, geodata_dir, base_whitelist_file)):
         res["skipped"].append("nothing_to_do")
         return res
 
     def _skip(why: str) -> None:
         res["skipped"].append(why)
 
-    # 1) cfgpull.conf（URL + 设备号 + 间隔）——缺任一项就不配置，拉取器会安静待机
+    # 1) cfgpull.conf。旧单入口允许待机，启用备用时必须能安全切换和验签。
     raw, public = _read_cfgpull_keys(device_key_file, pubkey_file)
-    if not cfg_url or not device_code:
+    if not cfg_backup_urls and (not cfg_url or not device_code):
         _skip("no_cfg_url_or_device_code")
     else:
         iv = int(interval or UPSTREAM_FLOW_DEFAULTS["cfg_interval"])
-        body = (
-            f"CFGPULL_URL={_shq(cfg_url)}\n"
-            f"CFGPULL_DEVICE_ID={_shq(device_code)}\n"
-            f"CFGPULL_INTERVAL={iv}\n"
-            "CFGPULL_INSECURE=0\n"
-            "CFGPULL_ALLOW_UNSIGNED=0\n"
-        )
-        sftp_put_bytes(sftp, body.encode("utf-8"), "/etc/f50pro/uplink/cfgpull.conf", mode=0o600)
-        res["cfg_conf"] = {"url": cfg_url, "device": device_code, "interval": iv}
+        body = cfgpull_conf(device_code, cfg_url, cfg_backup_urls, iv)
+        if cfg_backup_urls:
+            ssh_run(ssh, 'for cmd in curl flock usign openssl jsonfilter; do command -v "$cmd" >/dev/null || exit 1; done', timeout=15)
+        sftp_put_bytes(sftp, body, "/etc/f50pro/uplink/cfgpull.conf", mode=0o600)
+        res["cfg_conf"] = {"url": cfg_url, "backups": list(cfg_backup_urls), "device": device_code, "interval": iv}
 
     # 2) device.key（HMAC-SHA256(TEAM_SECRET, deviceID) 的 hex）
     if raw is None:
@@ -1389,6 +1407,7 @@ def _ensure_http_split_ports(ssh, sftp, *, user_page_root: str, admin_port: int)
 
 UPLINK_USER_FILES: tuple[tuple[str, str, int], ...] = (
     # install.sh 会安装这些文件；漏了任何一项，staging 里就找不到，provision 直接失败。
+    ("f50pro-sync.sh", "/usr/libexec/f50pro-sync.sh", 0o755),
     ("f50pro-cfgpull.sh", "/usr/libexec/f50pro-cfgpull.sh", 0o755),
     ("f50pro-cfgpull.init", "/etc/init.d/f50pro-cfgpull", 0o755),
     ("f50pro-report.sh", "/usr/libexec/f50pro-report.sh", 0o755),
@@ -1431,6 +1450,8 @@ def _ensure_uplink_user(
         ssh,
         "sh -n /usr/libexec/f50pro-uplink.sh && "
         "sh -n /usr/libexec/f50pro-uplink-connector.sh && "
+        "sh -n /usr/libexec/f50pro-sync.sh && sh -n /usr/libexec/f50pro-cfgpull.sh && "
+        "sh -n /usr/libexec/f50pro-report.sh && "
         "sh -n /usr/libexec/rpcd/f50pro-uplink && "
         "ucode /usr/libexec/rpcd/f50pro-wifi list >/dev/null && "
         "sh -n /usr/libexec/rpcd/f50pro-sim && "
@@ -3103,6 +3124,7 @@ def provision_openwrt(
     l2tp_pkg_dir: Path | None = None,
     device_code: str | None = None,
     cfg_url: str | None = None,
+    cfg_backup_urls: tuple[str, ...] = (),
     cfg_device_key_file: Path | None = None,
     cfg_pubkey_file: Path | None = None,
     cfg_interval: int | None = None,
@@ -3114,6 +3136,8 @@ def provision_openwrt(
         raise ValueError(f"Profile {profile_id} does not include OpenWrt")
     validate_openwrt_wifi_password(wifi_password)
     _read_cfgpull_keys(cfg_device_key_file, cfg_pubkey_file)
+    if cfg_backup_urls or (device_code and cfg_url):
+        cfgpull_conf(device_code, cfg_url, cfg_backup_urls, cfg_interval)
     mihomo_files = None
     if standalone_mihomo:
         if include_openclash:
@@ -3620,6 +3644,7 @@ def provision_openwrt(
             sftp_final,
             device_code=device_code,
             cfg_url=cfg_url,
+            cfg_backup_urls=cfg_backup_urls,
             device_key_file=cfg_device_key_file,
             pubkey_file=cfg_pubkey_file,
             interval=cfg_interval,
@@ -3683,6 +3708,7 @@ def provision_openwrt(
 def add_cfgpull_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--device-code", help="设备号（用于 cfgpull 的 CFGPULL_DEVICE_ID）")
     parser.add_argument("--cfg-url", help="配置下发服务基址（如 https://admin.example.com）")
+    parser.add_argument("--cfg-backup-url", action="append", default=[], help="备用 HTTPS 根地址，按优先级最多指定两次")
     parser.add_argument("--cfg-device-key-file", type=Path, help="含 64 位 hex 的 HMAC 设备密钥文件")
     parser.add_argument("--cfg-pubkey-file", type=Path, help="配置验签公钥（缺省保留设备原公钥）")
     parser.add_argument("--cfg-interval", type=int, default=None, help="拉取间隔秒（默认 900）")
@@ -3770,6 +3796,7 @@ def main() -> int:
         l2tp_pkg_dir=args.l2tp_pkg_dir,
         device_code=args.device_code,
         cfg_url=args.cfg_url,
+        cfg_backup_urls=tuple(args.cfg_backup_url),
         cfg_device_key_file=args.cfg_device_key_file,
         cfg_pubkey_file=args.cfg_pubkey_file,
         cfg_interval=args.cfg_interval,

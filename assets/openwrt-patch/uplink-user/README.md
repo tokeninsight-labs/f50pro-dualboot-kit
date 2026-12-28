@@ -8,6 +8,7 @@
 | `f50pro-uplink.rpcd` | `/usr/libexec/rpcd/f50pro-uplink` | rpcd 插件：`status/enable/disable/exits/set_exit/reload/diag` |
 | `f50pro-uplink.sh` | `/usr/libexec/f50pro-uplink.sh` | **状态机 + 路由 + kill-switch**（唯一权威） |
 | `f50pro-uplink-connector.sh` | `/usr/libexec/f50pro-uplink-connector.sh` | 隧道连接器（L2TP：xl2tpd + ppp，可选 strongswan） |
+| `f50pro-sync.sh` | `/usr/libexec/f50pro-sync.sh` | 拉取和上报共用的配置解析、请求签名和入口选择，无独立服务 |
 | `f50pro-cfgpull.sh` | `/usr/libexec/f50pro-cfgpull.sh` | 拉取签名配置并渲染 `config.env` / `exits.json` / 规则（不影响用户开关与已选出口） |
 | `f50pro-cfgpull.init` | `/etc/init.d/f50pro-cfgpull` | 定时拉取（默认 900s + 抖动；未配置时待机） |
 | `f50pro-report.sh` | `/usr/libexec/f50pro-report.sh` | 上报运行状态（链路/当前出口/配置指纹/规则数），**不含凭据** |
@@ -114,15 +115,25 @@ UPLINK_IPSEC_PSK=
 ```
 /etc/f50pro/uplink/cfgpull.conf    # 0600
   CFGPULL_URL=https://admin.example.com
-  CFGPULL_DEVICE_ID=645R4678
+  CFGPULL_BACKUP_URL_1=https://backup.example.net
+  CFGPULL_BACKUP_URL_2=https://backup.example.org
+  CFGPULL_DEVICE_ID=SIM00001
   CFGPULL_INTERVAL=900
 /etc/f50pro/uplink/device.key      # 每台设备自己的 HMAC 密钥（64 hex，刷机时写入）
 /etc/f50pro/uplink/pubkey.usign    # usign 公钥
 ```
 
-`scripts/kit.py provision-openwrt` 和独立配网脚本共用 `--device-code`、`--cfg-url`、
+`scripts/kit.py provision-openwrt` 和独立配网脚本共用 `--device-code`、`--cfg-url`、可重复两次的 `--cfg-backup-url`、
 `--cfg-device-key-file`、`--cfg-pubkey-file`、`--cfg-interval`、`--geodata-dir` 和 `--base-whitelist-file`。
 首次启用拉取时须提供对应的两行 usign 配置公钥。省略公钥会保留已有文件，固件更新密钥独立管理。
+
+入口填 HTTPS 根地址，所有地址应指向同一服务、共享设备身份和版本。相同地址按优先级去重。
+旧单入口配置仍可使用。升级时同步安装 `f50pro-sync.sh`、拉取器和上报器，再重启这两个服务。
+配置备用地址后需有 curl、flock、TLS 校验、usign 验签及包含设备号与版本的签名配置。
+
+- 网络或证书故障、跳转、502/503/504 时按顺序尝试其他入口，不跟随跳转。鉴权、限流、验签、版本或资产摘要异常时停止本轮。
+- 切换时重新下载配置原文和签名，不携带上一入口的 ETag。验证资产和状态接口后再应用，拒绝版本倒退或同版本不同内容。全部失联时保留已应用配置并退避。
+- 两个服务共享 `/tmp/run/f50pro-origin.state`，仅拉取器在锁内更改。备用运行时约每 5 分钟探测优先级更高的入口，连续两次通过且驻留至少 10 分钟才回切。重启或修改配置后从主地址开始。
 
 ```sh
 f50pro-cfgpull.sh            # 拉一次
