@@ -2537,7 +2537,11 @@ def _apply_usb_net_mode_transition(
     # Step 1: Apply device-usb set-net synchronously first; persist u30pro.usb.mode ONLY for permanent changes.
     cfg_cmd = f"/usr/libexec/unisoc-modem/device-usb set-net {_shq(target_mode)} {scope} 1 >/dev/null"
     if plan["permanent"]:
-        cfg_cmd += f" && uci set u30pro.usb=usb && uci set u30pro.usb.mode={_shq(target_mode)} && uci commit u30pro"
+        # Newer images persist the mode in device-usb's own policy store and may omit the legacy UCI section.
+        cfg_cmd += (
+            " && if uci -q get u30pro.usb.mode >/dev/null 2>&1; then "
+            f"uci set u30pro.usb.mode={_shq(target_mode)} && uci commit u30pro; fi"
+        )
     try:
         rc_cfg, out_cfg, err_cfg = ssh_run(ssh, cfg_cmd, check=False, timeout=25)
         if rc_cfg == -1:
