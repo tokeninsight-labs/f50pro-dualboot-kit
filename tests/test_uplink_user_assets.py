@@ -665,6 +665,11 @@ def _cfgpull_sandbox(tmp_path: Path, payload: dict) -> dict[str, Path]:
     logger = bindir / "logger"
     logger.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     logger.chmod(0o755)
+    # Minimal BusyBox tr treats the names of character classes as literal letters.
+    tr = bindir / "tr"
+    tr.write_text('#!/bin/sh\n[ "$2" != "[:space:]" ] || set -- -d "space"\n'
+                  f'exec "{shutil.which("tr")}" "$@"\n')
+    tr.chmod(0o755)
     payload_file = tmp_path / "payload.json"
     payload_file.write_text(json.dumps(payload), encoding="utf-8")
     return {"bin": bindir, "cfg": cfg, "state": state, "payload": payload_file, "tmp": tmp_path}
@@ -924,6 +929,8 @@ REPORT_SH = ASSET_DIR / "f50pro-report.sh"
 
 
 def test_report_sends_status_without_credentials(tmp_path: Path) -> None:
+    import hmac
+
     sandbox = _cfgpull_sandbox(tmp_path, CFGPULL_PAYLOAD)
     cfg = sandbox["cfg"]
     key_hex = "00112233445566778899aabbccddeeff" * 2
@@ -982,7 +989,7 @@ def test_report_sends_status_without_credentials(tmp_path: Path) -> None:
     assert body["assets_sha256"] == hashlib.sha256((cfg / "assets.versions").read_bytes()).hexdigest()
     assert "rules_dns_count" not in body and "rules_ip_count" not in body
     assert body["client_version"] == "9.9.9"
-    assert len(body["config_sha256"]) == 64
+    assert body["config_sha256"] == "a" * 64
 
     # 凭据绝不能出现在上报体里
     blob = json.dumps(body)
@@ -992,7 +999,12 @@ def test_report_sends_status_without_credentials(tmp_path: Path) -> None:
     # 签名覆盖 /v1/device/<id>/status
     log = (tmp_path / "curl.log").read_text()
     assert "/v1/device/645R4678/status" in log
-    assert "X-F50-Sig:" in log
+    parts = log.split()
+    device = parts[parts.index("X-F50-Device:") + 1]
+    ts = parts[parts.index("X-F50-Ts:") + 1]
+    path = "/" + parts[-1].split("/", 3)[3]
+    assert parts[parts.index("X-F50-Sig:") + 1] == hmac.new(
+        bytes.fromhex(key_hex), f"{device}\n{ts}\n{path}".encode(), hashlib.sha256).hexdigest()
     uplink.write_text("#!/bin/sh\necho '{\"ok\":1,\"exit_mode\":\"default\",\"exit\":null}'\n")
     subprocess.run(["sh", str(REPORT_SH), "once"], env=env, check=True)
     assert json.loads(capture.read_text())["selected_exit_id"] == ""

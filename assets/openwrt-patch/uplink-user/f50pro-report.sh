@@ -111,7 +111,8 @@ do_report() {
     have openssl || { log "missing_dependency:openssl"; return 1; }
     have jsonfilter || { log "missing_dependency:jsonfilter"; return 1; }
 
-    _key="$(tr -d '[:space:]' < "$KEY_FILE" 2>/dev/null)"
+    # 精简版 BusyBox tr 只传显式空白，避免误删十六进制字符。
+    _key="$(tr -d ' \t\r\n' < "$KEY_FILE" 2>/dev/null)"
     case "$_key" in
         ""|*[!0-9a-fA-F]*) log "device_key_invalid"; return 1 ;;
     esac
@@ -129,7 +130,7 @@ do_report() {
     _allowed="$(cfg UPLINK_FEATURE_ALLOWED 1)"
     case "$_allowed" in 1|true) _allowed=true ;; *) _allowed=false ;; esac
 
-    _sha="$(head -1 "$CFG_DIR/.config.sha256" 2>/dev/null | tr -d '[:space:]')"
+    _sha="$(head -1 "$CFG_DIR/.config.sha256" 2>/dev/null | tr -d ' \t\r\n')"
     _age=0
     _mt="$(file_mtime "$CFG_DIR/.config.sha256")"
     _now="$(date +%s)"
