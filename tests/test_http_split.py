@@ -140,7 +140,7 @@ BASE = {"reachable": True, "model": "f50pro", "slot_suffix": "_b", "luci_http_st
 
 
 def test_verify_passes_on_any_values_when_property_holds() -> None:
-    for root, section in (("/srv/user-page", "admin"), ("/www-portal", "admin"), ("/data/page", "mgmt")):
+    for root, section in (("/srv/user-page", "admin"), ("/www-demo", "admin"), ("/data/page", "mgmt")):
         checks = _checks(dict(BASE, http_split={"main_home": root, "main_cgi": "", "admin_sections": section, "main_up": "1"}))
         assert checks["openwrt_http_split"]["status"] == "PASS", root
         assert root in checks["openwrt_http_split"]["detail"]
@@ -217,7 +217,7 @@ def test_fails_when_admin_instance_lost_its_entry(monkeypatch: pytest.MonkeyPatc
 
 def test_verify_fails_when_lua_prefix_still_on_user_port() -> None:
     checks = _checks(dict(BASE, http_split={
-        "main_home": "/www-portal", "main_cgi": "", "main_lua": "/cgi-bin/luci=/usr/lib/lua/luci/sgi/uhttpd.lua",
+        "main_home": "/www-demo", "main_cgi": "", "main_lua": "/cgi-bin/luci=/usr/lib/lua/luci/sgi/uhttpd.lua",
         "admin_sections": "", "main_up": "1"}))
     rec = checks["openwrt_http_split"]
     assert rec["status"] == "FAIL"
@@ -226,7 +226,7 @@ def test_verify_fails_when_lua_prefix_still_on_user_port() -> None:
 
 def test_verify_passes_when_admin_uses_lua_prefix() -> None:
     checks = _checks(dict(BASE, http_split={
-        "main_home": "/www-portal", "main_cgi": "", "main_lua": "",
+        "main_home": "/www-demo", "main_cgi": "", "main_lua": "",
         "admin_sections": "admin", "main_up": "1"}))
     assert checks["openwrt_http_split"]["status"] == "PASS"
 
