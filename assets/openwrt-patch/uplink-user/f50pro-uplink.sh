@@ -262,6 +262,13 @@ geodata_ready() {
     [ -e "$_g1" ] && [ -e "$_g2" ]
 }
 
+dns_servers() {
+    local server IFS=','
+    for server in $1; do
+        [ -z "$server" ] || printf "%s- %s\n" "$3" "$(yaml_quote "$server#$2")"
+    done
+}
+
 write_mihomo_config() {
     _tun="$(tun_iface)"
     _wan="$(wan_iface)"
@@ -269,7 +276,7 @@ write_mihomo_config() {
     resolve_exit
     _id="$_sid"
     _dom_dns="$(cfg UPLINK_DNS_DOMESTIC '223.5.5.5,119.29.29.29')"
-    _over_dns="$(cfg UPLINK_DNS_OVERSEAS 'https://1.1.1.1/dns-query')"
+    _over_dns="$(cfg UPLINK_DNS_OVERSEAS 'https://1.1.1.1/dns-query,https://8.8.8.8/dns-query')"
     mkdir -p "$MIHOMO_DIR" 2>/dev/null || return 1
     _tmp="$MIHOMO_CFG.tmp"
     {
@@ -305,15 +312,20 @@ write_mihomo_config() {
         printf '  ipv6: false\n'
         printf '  enhanced-mode: normal\n'
         printf '  nameserver:\n'
-        _oifs="$IFS"; IFS=','
-        for _s in $_dom_dns; do IFS="$_oifs"; [ -n "$_s" ] && printf "    - '%s#wan'\n" "$_s"; IFS=','; done
-        IFS="$_oifs"
+        dns_servers "$_dom_dns" wan '    '
         printf '  nameserver-policy:\n'
+        if [ -f "$MIHOMO_DIR/ruleset/uplink-deny.yaml" ]; then
+            printf "    'rule-set:uplink-deny':\n"
+            dns_servers "$_dom_dns" wan '      '
+        fi
+        if [ -f "$MIHOMO_DIR/ruleset/uplink-allow.yaml" ]; then
+            printf "    'rule-set:uplink-allow':\n"
+            dns_servers "$_over_dns" "$_ov" '      '
+        fi
         printf "    'geosite:cn':\n"
-        IFS=','; for _s in $_dom_dns; do IFS="$_oifs"; [ -n "$_s" ] && printf "      - '%s#wan'\n" "$_s"; IFS=','; done
-        IFS="$_oifs"
+        dns_servers "$_dom_dns" wan '      '
         printf "    'geosite:geolocation-!cn':\n"
-        printf "      - '%s#%s'\n" "$_over_dns" "$_ov"
+        dns_servers "$_over_dns" "$_ov" '      '
         # sniffer：不用 fake-ip 时，mihomo 不会保存 IP→域名映射，
         # 必须从 TLS SNI / HTTP Host 里拿域名，否则域名规则（GEOSITE/RULE-SET）对 TCP 连接不生效。
         printf 'sniffer:\n'
@@ -428,54 +440,61 @@ tun_ready() { "$IP" -o link show "$(tun_iface)" >/dev/null 2>&1; }
 
 # ---------- dnsmasq：把 LAN 的 DNS 指给 mihomo（双向解析）----------
 DNSMASQ_ENTRY="127.0.0.1#1053"
-dnsmasq_on() {
-    command -v uci >/dev/null 2>&1 || return 0
-    _dom="$(cfg UPLINK_DNS_FALLBACK 223.5.5.5)"
-    # uci 返回的是空格分隔的一行；必须按词比较，否则每次 tick 都会重复追加（真机踩过：48 份）
-    _cur="$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null)"
-    _ok_mihomo=0; _ok_dom=0; _need=0
-    for _s in $_cur; do
-        [ "$_s" = "$DNSMASQ_ENTRY" ] && { _ok_mihomo=$((_ok_mihomo + 1)); continue; }
-        [ "$_s" = "$_dom" ] && _ok_dom=$((_ok_dom + 1))
-    done
-    if [ "$_ok_mihomo" = "1" ] && [ "$_ok_dom" -ge 1 ]; then
+# 用同一次 UCI 提交保存原选项和接管标记，保留列表、缺省值和关闭前的 noresolv。
+dnsmasq_apply() (
+    have uci || return 0
+    key='dhcp.@dnsmasq[0]'
+    legacy="$CFG_DIR/.dnsmasq-managed"
+    pending="$STATE_DIR/dnsmasq-restart"
+    managed="$(uci -q get "$key.f50_dns_managed")"
+    servers="$(uci -q get "$key.server")"
+    if [ "$1" = on ]; then
+        netstat -lnu | grep -q ' 127\.0\.0\.1:1053 ' || return 1
+        if [ "$managed" = 1 ] && [ "$servers" = "$DNSMASQ_ENTRY" ] &&
+           [ "$(uci -q get "$key.noresolv")" = 1 ]; then
+            [ -f "$pending" ] || return 0
+        fi
+    elif [ "$managed" != 1 ] && [ ! -f "$legacy" ] && [ ! -f "$pending" ]; then
         return 0
     fi
-    # 需要重建：保留其它条目（去重），再确保 mihomo + 国内备用各一条
-    _keep=""
-    for _s in $_cur; do
-        [ "$_s" = "$DNSMASQ_ENTRY" ] && continue
-        case " $_keep " in *" $_s "*) continue ;; esac
-        _keep="$_keep $_s"
-    done
-    uci -q delete dhcp.@dnsmasq[0].server 2>/dev/null || true
-    uci add_list "dhcp.@dnsmasq[0].server=$DNSMASQ_ENTRY" 2>/dev/null || true
-    uci add_list "dhcp.@dnsmasq[0].server=$_dom" 2>/dev/null || true
-    for _s in $_keep; do
-        [ "$_s" = "$_dom" ] && continue
-        uci add_list "dhcp.@dnsmasq[0].server=$_s" 2>/dev/null || true
-    done
-    uci commit dhcp 2>/dev/null || true
-    printf '1\n' > "$CFG_DIR/.dnsmasq-managed" 2>/dev/null || true
-    /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
-}
 
-dnsmasq_off() {
-    [ -f "$CFG_DIR/.dnsmasq-managed" ] || return 0
-    command -v uci >/dev/null 2>&1 || return 0
-    _cur="$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null)"
-    _keep=""
-    for _s in $_cur; do
-        [ "$_s" = "$DNSMASQ_ENTRY" ] && continue
-        case " $_keep " in *" $_s "*) continue ;; esac
-        _keep="$_keep $_s"
+    # 独立暂存，失败时不留下半套配置，也不提交用户尚未保存的修改。
+    changes="$(uci -q changes dhcp)" && [ -z "$changes" ] || return 1
+    delta="$(mktemp -d)" || return 1
+    trap 'rm -rf "$delta"' EXIT
+    edit() { uci -q -t "$delta" "$@"; }
+    if [ "$managed" != 1 ] && [ -f "$legacy" ]; then
+        # 旧版关闭时只移除本机解析器，保留原有备用服务器。
+        case " $servers " in
+            *" $DNSMASQ_ENTRY "*) edit del_list "$key.server=$DNSMASQ_ENTRY" || return 1 ;;
+        esac
+    fi
+    for opt in server noresolv; do
+        if [ "$1" = on ] && [ "$managed" != 1 ]; then
+            if edit get "$key.$opt" >/dev/null; then
+                edit rename "$key.$opt=f50_saved_$opt" || return 1
+            fi
+        elif [ "$managed" = 1 ]; then
+            if edit get "$key.$opt" >/dev/null; then
+                edit delete "$key.$opt" || return 1
+            fi
+            if [ "$1" = off ] && edit get "$key.f50_saved_$opt" >/dev/null; then
+                edit rename "$key.f50_saved_$opt=$opt" || return 1
+            fi
+        fi
     done
-    uci -q delete dhcp.@dnsmasq[0].server 2>/dev/null || true
-    for _s in $_keep; do uci add_list "dhcp.@dnsmasq[0].server=$_s" 2>/dev/null || true; done
-    uci commit dhcp 2>/dev/null || true
-    rm -f "$CFG_DIR/.dnsmasq-managed" 2>/dev/null || true
-    /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
-}
+    if [ "$1" = on ]; then
+        edit add_list "$key.server=$DNSMASQ_ENTRY" &&
+        edit set "$key.noresolv=1" &&
+        edit set "$key.f50_dns_managed=1" || return 1
+    elif [ "$managed" = 1 ]; then
+        edit delete "$key.f50_dns_managed" || return 1
+    fi
+    touch "$pending" && edit commit dhcp || return 1
+    rm -f "$legacy"
+    /etc/init.d/dnsmasq restart >/dev/null 2>&1 || return 1
+    rm -f "$pending"
+)
 
 connector() {   # up|down|status
     [ -x "$CONNECTOR" ] || { printf 'missing_connector'; return 1; }
@@ -539,16 +558,16 @@ run_tick() {
     fi
     if [ "$active" = 0 ]; then
         mihomo_stop
-        dnsmasq_off
         route_direct
         [ -x "$CONNECTOR" ] && "$CONNECTOR" down >/dev/null 2>&1 || true
+        dnsmasq_apply off || { state_write error dnsmasq_failed; return 1; }
         state_write down ""
         return 0
     fi
 
     if other_mihomo_running; then
         mihomo_stop
-        dnsmasq_off
+        dnsmasq_apply off || log "dnsmasq restore failed"
         state_write error "conflict:openclash"
         return 0
     fi
@@ -556,11 +575,12 @@ run_tick() {
     # 首次拨号也可能阻塞。先让普通流量可以直连，断线重拨时保持 TUN。
     if ! ensure_mihomo; then
         mihomo_stop
-        dnsmasq_off
+        dnsmasq_apply off || log "dnsmasq restore failed"
         state_write error "$_start_error"
         return 1
     fi
-    dnsmasq_on
+    local dns_ok=1
+    dnsmasq_apply on || dns_ok=0
     _err=""
     if [ -n "$(cfg UPLINK_L2TP_SERVER '')" ]; then
         _res="$(connector up 2>/dev/null)"
@@ -582,6 +602,7 @@ run_tick() {
         invalid) _err=invalid_exit ;;
         unavailable) [ -n "$_err" ] || _err=exit_config_unavailable ;;
     esac
+    [ "$dns_ok" = 1 ] || { state_write error dnsmasq_failed; return 1; }
     state_write up "$_err"
 }
 
@@ -634,6 +655,9 @@ verify_split() (
     "$IP" -4 rule show >/dev/null
     if enabled && feature_allowed; then
         mihomo_running && tun_ready || exit 1
+        [ "$(uci -q get 'dhcp.@dnsmasq[0].server')" = "$DNSMASQ_ENTRY" ] || exit 1
+        [ "$(uci -q get 'dhcp.@dnsmasq[0].noresolv')" = 1 ] || exit 1
+        netstat -lnu | grep -q ' 127\.0\.0\.1:1053 ' || exit 1
         "$IP" -4 rule show | grep -q 'iif br-lan lookup 205'
         "$IP" -4 rule show | grep -q 'fwmark 0xf50 lookup 206'
         "$IP" -4 route show table 205 | grep -Fq "default dev $(tun_iface) "

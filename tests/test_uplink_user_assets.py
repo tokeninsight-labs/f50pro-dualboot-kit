@@ -1214,13 +1214,29 @@ def test_split_config_dns_policy_is_bidirectional(sandbox: dict[str, Path]) -> N
     assert "listen: 127.0.0.1:1053" in cfg
     assert "'geosite:cn'" in cfg and "223.5.5.5" in cfg
     assert "'geosite:geolocation-!cn'" in cfg
-    assert "dns-query#exit" in cfg, "海外域名必须经出口解析（防污染）"
+    assert "https://1.1.1.1/dns-query#exit" in cfg
+    assert "https://8.8.8.8/dns-query#exit" in cfg
     assert "enhanced-mode: normal" in cfg, "不使用 fake-ip"
     assert "sniffer:" in cfg and "enable: true" in cfg, "无 fake-ip 时必须开 sniffer 才能拿到域名"
 
 
+def test_dns_domain_providers_follow_exit_and_respect_override(sandbox):
+    rules = sandbox["cfg"] / "mihomo/ruleset"
+    rules.mkdir(parents=True)
+    for role in ("deny", "allow-ipcidr"):
+        (rules / f"uplink-{role}.yaml").write_text("payload: []\n")
+    (sandbox["cfg"] / "config.env").write_text("UPLINK_DNS_OVERSEAS=https://dns.example/query\n")
+    cfg = _render_config_for_test(sandbox, provider=True, exits={"exits": []})
+    policy = cfg.split("nameserver-policy:")[1].split("sniffer:")[0]
+    deny, allow = policy.split("'rule-set:uplink-allow':")
+    assert "'rule-set:uplink-deny':" in deny and "#wan" in deny and "#l2tp" not in deny
+    assert "https://dns.example/query#l2tp" in allow.split("'geosite:cn'")[0]
+    assert "ipcidr" not in policy and "dns-query" not in policy
+
+
 def test_split_config_uses_rule_set_only_when_provider_exists(sandbox: dict[str, Path]) -> None:
     plain = _render_config_for_test(dict(sandbox))
+    assert "rule-set:" not in plain
     assert "RULE-SET" not in plain and "rule-providers" not in plain
     shutil.rmtree(sandbox["cfg"] / "mihomo", ignore_errors=True)
     (sandbox["cfg"] / "enabled").write_text("1\n")
