@@ -55,7 +55,7 @@ KIT_PROTOCOL_VERSION = 2
 
 # Filled by main() so that a later failure report names the command and never prints these secrets.
 _FAILURE_CONTEXT: dict[str, Any] = {"command": "", "profile": "", "secrets": []}
-_SECRET_ARGS = ("webui_password", "wifi_password", "root_password", "wifi_ssid", "adb_serial")
+_SECRET_ARGS = ("webui_password", "wifi_password", "root_password", "user_account_password", "wifi_ssid", "adb_serial")
 
 
 def _rel(p: Path) -> Path:
@@ -877,7 +877,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ow.add_argument("--target-iface")
     p_ow.add_argument("--zonename", default="Asia/Shanghai")
     p_ow.add_argument("--timezone", default="CST-8")
-    p_ow.add_argument("--secrets-stdin", action="store_true", help="Read JSON credentials from stdin instead of argv")
+    p_ow.set_defaults(user_account_password=None)
+    p_ow.add_argument("--secrets-stdin", action="store_true", help="Read JSON credentials including optional user_account_password from stdin")
     p_ow.add_argument("--ssh-host-key-sha256", help="Pinned SSH server host key SHA-256 hex digest")
     p_ow.add_argument("--skip-openwrt-updater", action="store_true", help="Skip installing OpenWrt in-device patch updater")
     p_ow.add_argument("--user-page-root", help="Serve a user-facing page from this docroot on :80 (needs --admin-http-port)")
@@ -982,7 +983,7 @@ def _merge_stdin_secrets(args: argparse.Namespace) -> None:
     payload = json.loads(raw)
     if not isinstance(payload, dict):
         raise ValueError("--secrets-stdin expects a JSON object")
-    for key in ("webui_password", "wifi_password", "root_password"):
+    for key in ("webui_password", "wifi_password", "root_password", "user_account_password"):
         val = payload.get(key)
         if val is not None and hasattr(args, key):
             setattr(args, key, str(val))
@@ -1202,6 +1203,7 @@ def main(argv: list[str] | None = None) -> int:
             wifi_ssid=args.wifi_ssid,
             wifi_password=args.wifi_password,
             root_password=args.root_password,
+            user_account_password=args.user_account_password,
             generate_password=args.generate_password,
             zonename=getattr(args, "zonename", "Asia/Shanghai"),
             timezone=getattr(args, "timezone", "CST-8"),

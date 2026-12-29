@@ -380,7 +380,11 @@ def test_provision_cli_forwards_cfgpull_options(monkeypatch: pytest.MonkeyPatch,
     backups = ('https://backup.example.test', 'https://secondary.example.test')
     for url in backups:
         argv.extend(['--cfg-backup-url', url])
-    assert kit.main(argv) == 0
+    from io import StringIO
+    monkeypatch.setattr("sys.stdin", StringIO('{"root_password":"fixture-a","user_account_password":"fixture-b"}'))
+    assert kit.main(argv + ["--secrets-stdin"]) == 0
+    assert passed["root_password"] == "fixture-a"
+    assert passed["user_account_password"] == "fixture-b"
     assert passed['cfg_backup_urls'] == backups
     assert {name: passed[name] for name in options} == options
 
