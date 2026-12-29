@@ -64,6 +64,9 @@ ipsec_ready() {
 
 ipsec_config() {
     case "$1" in ''|*[!a-zA-Z0-9._:-]*) return 1 ;; esac
+    case "${3:-dynamic}" in dynamic|*[0-9.]*) ;; *) return 1 ;; esac
+    _local_ts="${3:-dynamic}"
+    [ "$_local_ts" = dynamic ] || _local_ts="${_local_ts}/32"
     _hex=$(printf '%s' "$2" | od -An -tx1 -v | tr -d ' \n')
     [ -n "$_hex" ] || return 1
     cat <<EOF
@@ -71,6 +74,7 @@ connections {
   f50pro-l2tp {
     version = 1
     remote_addrs = $1
+    local_addrs = $3
     encap = yes
     proposals = aes256-sha256-modp2048,aes256-sha1-modp2048,aes128-sha1-modp2048
     dpd_delay = 30s
@@ -85,7 +89,7 @@ connections {
       f50pro-l2tp {
         mode = transport
         reqid = 1701
-        local_ts = dynamic[udp/1701]
+        local_ts = ${_local_ts}[udp/1701]
         remote_ts = dynamic[udp/1701]
         esp_proposals = aes256-sha256,aes128-sha256,aes256-sha1,aes128-sha1
       }
@@ -110,9 +114,14 @@ ipsec_load() {
     ipsec_ready
 }
 
+route_source_for() {
+    "$IP" -4 route get "$1" 2>/dev/null |
+        sed -n 's/.* src \([^ ]*\).*/\1/p' | head -n 1
+}
+
 ipsec_up() {
     mkdir -p /etc/swanctl/conf.d || return 1
-    ipsec_config "$1" "$2" > "$ipsec_file.new" && mv -f "$ipsec_file.new" "$ipsec_file" || return 1
+    ipsec_config "$1" "$2" "$3" > "$ipsec_file.new" && mv -f "$ipsec_file.new" "$ipsec_file" || return 1
     # xl2tpd 会自行重拨。即使 SA 在两次检查之间消失，也不能明文发送 L2TP。
     nft -f - <<'EOF' || return 1
 add table inet f50_l2tp
@@ -206,7 +215,11 @@ EOF
         _psk="$(cfg UPLINK_IPSEC_PSK "")"
         [ -n "$_psk" ] || { printf 'error:ipsec_psk_missing'; return 0; }
         have swanctl || { printf 'missing_dependency:strongswan'; return 0; }
-        ipsec_up "$_server" "$_psk" || { printf 'error:ipsec_failed'; return 0; }
+        # The TUN interface may already own a default route. Pin the L2TP
+        # transport selector to the source chosen for the real WAN route.
+        _ipsec_src="$(route_source_for "$_server")"
+        [ -n "$_ipsec_src" ] || { printf 'error:ipsec_source_unresolved'; return 0; }
+        ipsec_up "$_server" "$_psk" "$_ipsec_src" || { printf 'error:ipsec_failed'; return 0; }
     fi
 
     # --- 启动 xl2tpd 并发起 LAC 连接 ---

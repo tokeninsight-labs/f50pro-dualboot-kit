@@ -25,6 +25,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 ASSET_DIR = REPO / "assets" / "openwrt-patch" / "uplink-user"
 UPLINK_SH = ASSET_DIR / "f50pro-uplink.sh"
+CONNECTOR_SH = ASSET_DIR / "f50pro-uplink-connector.sh"
 UPLINK_RPCD = ASSET_DIR / "f50pro-uplink.rpcd"
 SIM_RPCD = ASSET_DIR / "f50pro-sim.rpcd"
 ACL = ASSET_DIR / "f50pro-user.acl.json"
@@ -40,6 +41,16 @@ SHELL_FILES = sorted(
 def test_shell_syntax(path: Path) -> None:
     r = subprocess.run(["sh", "-n", str(path)], capture_output=True, text=True)
     assert r.returncode == 0, f"{path.name}: {r.stderr}"
+
+
+def test_l2tp_ipsec_selector_uses_wan_source_outside_nft_heredoc() -> None:
+    text = CONNECTOR_SH.read_text(encoding="utf-8")
+    route_fn = text.index("route_source_for() {")
+    nft_start = text.index("nft -f - <<'EOF'")
+    assert route_fn < nft_start
+    assert "_ipsec_src=\"$(route_source_for \"$_server\")\"" in text
+    assert 'ipsec_config "$1" "$2" "$3"' in text
+    assert "local_addrs = $3" in text
 
 
 # ---------------------------------------------------------------- 2) ACL
@@ -1367,11 +1378,12 @@ def test_geodata_cannot_replace_standalone_executable(tmp_path):
 def test_l2tp_ipsec_config(tmp_path: Path) -> None:
     connector = ASSET_DIR / 'f50pro-uplink-connector.sh'
     psk = 'test " psk # ' * 4
-    result = subprocess.run(['sh', '-c', '. "$0" >/dev/null; ipsec_config example.test "$1"',
+    result = subprocess.run(['sh', '-c', '. "$0" >/dev/null; ipsec_config example.test "$1" 192.0.2.47',
                              str(connector), psk], cwd=tmp_path, text=True, capture_output=True, check=True)
     lines = [line.strip() for line in result.stdout.splitlines()]
     assert 'mode = transport' in lines and 'reqid = 1701' in lines
-    assert all(f'{side}_ts = dynamic[udp/1701]' in lines for side in ('local', 'remote'))
+    assert 'local_ts = 192.0.2.47/32[udp/1701]' in lines
+    assert 'remote_ts = dynamic[udp/1701]' in lines
     assert 'secret = 0x' + psk.encode().hex() in lines
 
 
