@@ -265,6 +265,7 @@ def test_deny_rule_precedes_oversea_rule(sandbox: dict[str, Path]) -> None:
     assert cfg.count("behavior: domain") == 2
     assert cfg.index("RULE-SET,uplink-deny-ipcidr,wan") < cfg.index("RULE-SET,uplink-allow,")
     assert "RULE-SET,uplink-allow-ipcidr,l2tp" in cfg
+    assert "    QUIC:\n      ports: [443]\n" in cfg and ",REJECT" not in cfg
     deny_at = cfg.index("- RULE-SET,uplink-deny,wan")
     allow_at = cfg.index("- RULE-SET,uplink-allow,")
     assert deny_at < allow_at, "deny 必须排在 oversea 前面"
@@ -1207,6 +1208,24 @@ def test_split_config_without_geodata_falls_back_to_geoip(sandbox: dict[str, Pat
     cfg = _render_config_for_test(sandbox, geodata=False)
     assert "GEOSITE," not in cfg
     assert "GEOIP,!CN,exit,no-resolve" in cfg
+
+
+def test_quic_sniffing_preserves_proxy_rules(sandbox):
+    rules = sandbox["cfg"] / "mihomo/ruleset"
+    rules.mkdir(parents=True)
+    for role in ("deny", "deny-ipcidr", "allow-ipcidr"):
+        (rules / f"uplink-{role}.yaml").write_text("payload: []\n")
+    cfg = _render_config_for_test(sandbox, provider=True, geodata=True)
+    assert "    QUIC:\n      ports: [443]\n" in cfg
+    assert cfg.split("rules:\n", 1)[1].splitlines() == [
+        "  - RULE-SET,uplink-deny,wan",
+        "  - RULE-SET,uplink-deny-ipcidr,wan",
+        "  - RULE-SET,uplink-allow,exit",
+        "  - RULE-SET,uplink-allow-ipcidr,exit",
+        "  - GEOSITE,geolocation-!cn,exit",
+        "  - GEOIP,!CN,exit,no-resolve",
+        "  - MATCH,wan",
+    ]
 
 
 def test_split_config_dns_policy_is_bidirectional(sandbox: dict[str, Path]) -> None:

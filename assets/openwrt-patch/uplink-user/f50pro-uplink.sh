@@ -326,12 +326,13 @@ write_mihomo_config() {
         dns_servers "$_dom_dns" wan '      '
         printf "    'geosite:geolocation-!cn':\n"
         dns_servers "$_over_dns" "$_ov" '      '
-        # sniffer：不用 fake-ip 时，mihomo 不会保存 IP→域名映射，
-        # 必须从 TLS SNI / HTTP Host 里拿域名，否则域名规则（GEOSITE/RULE-SET）对 TCP 连接不生效。
+        # normal 模式从 TLS、QUIC 和 HTTP 识别域名，保留原始目标地址。
         printf 'sniffer:\n'
         printf '  enable: true\n'
         printf '  override-destination: false\n'
         printf '  sniff:\n'
+        printf '    QUIC:\n'
+        printf '      ports: [443]\n'
         printf '    TLS:\n'
         printf '      ports: [443, 8443]\n'
         printf '    HTTP:\n'

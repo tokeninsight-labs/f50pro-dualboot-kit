@@ -166,6 +166,7 @@ rules:
 ```
 
 - `<exit>`：选了 socks5 出口是 `exit`，否则是 `l2tp`。非空池内选择失效时使用 `REJECT`，禁止自动改走裸 PPP。
+- Mihomo 从 UDP 443 的 QUIC 握手中嗅探可见域名，按同一套规则分流。SOCKS5 出口需由提供方支持 UDP ASSOCIATE。设备不主动拒绝 UDP 443，连接失败后是否重试 TCP 由客户端决定。
 - `uplink-deny` / `uplink-allow` 是 **file 型 rule-provider**，由 cfgpull 从管理端资产写入；
   文件名由资产的 `role` 决定（`allow` → `uplink-allow.yaml`，`deny` → `uplink-deny.yaml`），
   **设备不靠资产名猜用途**；文件不存在则对应 provider 与规则都不输出（老设备行为不变）。
